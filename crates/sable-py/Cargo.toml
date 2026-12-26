@@ -1,0 +1,10 @@
+[package]
+name="sable-py"
+version="0.1.0"
+edition="2021"
+[lib]
+name="_core"
+crate-type=["cdylib"]
+[dependencies]
+sable-core={path="../sable-core"}
+pyo3={version="0.29",features=["extension-module","abi3-py311"]}

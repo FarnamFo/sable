@@ -1,0 +1,3 @@
+[workspace]
+members=["crates/sable-core","crates/sable-py"]
+resolver="2"
