@@ -50,7 +50,7 @@ impl Drop for Locked {
     }
 }
 
-pub fn derive(pass: &[u8], salt: &[u8]) -> Result<Locked> {
+pub fn argon(pass: &[u8], salt: &[u8]) -> Result<Locked> {
     let mut master = Locked::new(32)?;
     let kdf = Argon2::new(
         Algorithm::Argon2id,
@@ -61,9 +61,21 @@ pub fn derive(pass: &[u8], salt: &[u8]) -> Result<Locked> {
     let mut scratch = Zeroizing::new(vec![argon2::Block::default(); kdf.params().block_count()]);
     kdf.hash_password_into_with_memory(pass, salt, &mut master, &mut scratch[..])
         .map_err(|_| anyhow::anyhow!("key derivation failed"))?;
+    Ok(master)
+}
+pub fn derive(pass: &[u8], salt: &[u8]) -> Result<Locked> {
+    let master = argon(pass, salt)?;
     let hk = Hkdf::<sha2::Sha256>::new(None, &master);
     let mut keys = Locked::new(64)?;
     hk.expand(b"sable/v1/vault", &mut keys[..32]).unwrap();
     hk.expand(b"sable/v1/audit", &mut keys[32..]).unwrap();
+    Ok(keys)
+}
+
+pub fn subkeys(root: &[u8]) -> Result<Locked> {
+    let hk = Hkdf::<sha2::Sha256>::new(None, root);
+    let mut keys = Locked::new(64)?;
+    hk.expand(b"sable/v2/vault", &mut keys[..32]).unwrap();
+    hk.expand(b"sable/v2/audit", &mut keys[32..]).unwrap();
     Ok(keys)
 }

@@ -2,7 +2,20 @@
 
 This source review covered the Unix Rust core, PyO3 interface, profile selection, command-line handling, installed dependencies and failure behavior. Tests use synthetic data in fresh directories. No production credentials or existing user vaults are needed. This is a developer review on macOS, without independent assurance or power-loss testing.
 
-## Findings and fixes
+## SBL2 review
+
+The v2 pass covers share parsing, Shamir functional correctness, rekeying, migration, audit verification and process handoff. All fixtures are disposable. The v1 fixture was created by the original broker with the test passphrase `legacy`. The checks below supplement the original review.
+
+| Finding | Change and verification |
+| --- | --- |
+| Retained root after ordinary rekey | For revocation, `rekey --rotate-root` replaces the root, slot, identifier and signing key. The default remains a rewrap with an explicit warning. Tests cover rotation after migration, consecutive changes, concurrent issuers, old share rejection and tampering in each signing period. |
+| Unused shares could reach a child or become a stored value | Non-terminal child stdin receives EOF. The broker rejects entire share strings in secret input, key names and command arguments. This cannot prevent exposure in shell history, process listings or embedded strings. A test passes more than the required quorum and verifies the child reads no input. |
+| Echo between prompts and competing readers | Rust serializes broker sessions within each process and masks the full input exchange. PTY tests verify terminal restoration on success and failure. Uncatchable termination can still leave a terminal in need of manual reset. |
+| Share and field validation | Validate all public indices before interpolation. Test independent polynomial values, public field vectors, maximum group size, generated subsets, invalid row sizes and checksum-valid malformed share metadata. The arithmetic uses fixed source-level operations. This review does not certify machine-code timing. |
+| Ambiguous migration input | Check the authenticated SBL1 payload against its original deterministic encoding, validate record bounds and reject preexisting audit history descriptors. Validate historical key lengths and signing boundaries. Tests cover corrupted logs, truncated vaults, blocked writes, wrong credentials and preserved original history. |
+| Stale file during a long prompt | Check file identity, size and timestamps before and after credential collection and before appending. Test replacement of either input while awaiting a quorum, an existing temporary candidate, a closed pipe and regular-file output. These checks reduce accidental races within the trusted-directory model. |
+
+## Original broker findings and fixes
 
 | Area | Change | Evidence |
 | --- | --- | --- |
@@ -14,7 +27,7 @@ This source review covered the Unix Rust core, PyO3 interface, profile selection
 
 ## Residual risks
 
-- Only launch trusted executables with trusted profiles. All keys are injected. Environment names such as PATH can change program selection. Inherited environment, file descriptors and stdin are visible to the child. Process arguments may be visible even if a usage error hides them.
+- Only launch trusted executables with trusted profiles. All keys are injected. Environment names such as PATH can change program selection. The child can see its inherited environment, open inheritable descriptors and an interactive terminal. Process arguments may be visible even if a usage error hides them.
 - Redaction checks exact byte sequences on separate streams. Arbitrary transformations, fragmentation across streams and a malicious child can defeat it. Long patterns can delay interactive prompts. The matcher and process launcher retain native copies outside the locked buffers.
 - Use a trusted directory tree on a local filesystem. Mode checks do not assess ACLs or defend against a same-user process replacing directories during an operation. Advisory locks require cooperation.
 - Each file update can be durable while the pair is inconsistent. Preserve evidence and restore a verified pair after a failed commit. A matching rollback of both files requires an external checkpoint to detect.

@@ -29,14 +29,59 @@ def main(
 
 
 @app.command()
-def init(ctx: typer.Context):
+def init(
+    ctx: typer.Context,
+    threshold: int | None = typer.Option(None, min=2, max=255),
+    shares: int | None = typer.Option(None, min=2, max=255),
+):
     """Create a vault in the selected profile."""
     root: Path = ctx.obj
     if root != Path.cwd():
         call(lambda: root.parent.mkdir(mode=0o700, exist_ok=True))
         call(lambda: root.mkdir(mode=0o700, exist_ok=True))
-    call(_core.init_vault, root)
-    console.print("[green]Vault initialized[/]")
+    if threshold is not None:
+        share_warning()
+    call(_core.init_vault, root, threshold, shares)
+    if threshold is None:
+        console.print("[green]Vault initialized[/]")
+    else:
+        typer.echo("Vault initialized", err=True)
+
+
+def share_warning():
+    typer.echo(
+        "Sensitive shares will appear once on stdout. Keep them out of logs and distribute separately.",
+        err=True,
+    )
+
+
+@app.command()
+def rekey(
+    ctx: typer.Context,
+    threshold: int = typer.Option(..., min=2, max=255),
+    shares: int = typer.Option(..., min=2, max=255),
+    rotate_root: bool = typer.Option(
+        False,
+        "--rotate-root",
+        help="Replace the root and audit key when revoking old access.",
+    ),
+):
+    """Unlock the current vault and issue a new threshold set."""
+    share_warning()
+    if not rotate_root:
+        typer.echo(
+            "Rewrapping preserves the root. Use --rotate-root to revoke access via old headers.",
+            err=True,
+        )
+    call(_core.rekey, ctx.obj, threshold, shares, rotate_root)
+    typer.echo("Vault rekeyed", err=True)
+
+
+@app.command()
+def migrate(ctx: typer.Context):
+    """Upgrade SBL1 using the existing passphrase and preserve its audit history."""
+    call(_core.migrate, ctx.obj)
+    console.print("Vault migrated to SBL2")
 
 
 @app.command(

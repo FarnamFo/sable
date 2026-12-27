@@ -7,7 +7,7 @@ use base64::{
 };
 use std::{
     ffi::OsStr,
-    io::{self, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     os::unix::{ffi::OsStrExt, process::ExitStatusExt},
     process::{Child, Command, Stdio},
 };
@@ -69,6 +69,15 @@ pub struct Running {
 }
 pub fn spawn(s: &State, args: &[String]) -> Result<Running> {
     let mut cmd = Command::new(&args[0]);
+    // The credentials stream may contain extra shares or be seekable.
+    if !io::stdin().is_terminal() {
+        cmd.stdin(Stdio::null());
+    } else {
+        // Discard any pasted typeahead before handing the terminal to the child.
+        if unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
     cmd.args(&args[1..])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

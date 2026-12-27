@@ -21,9 +21,33 @@ sable audit verify
 sable delete TOKEN
 ```
 
-Use a strong, unique passphrase. The first prompt sets it without confirmation. There is no recovery mechanism. Each subsequent operation reads it again. For pipes, provide the passphrase on the first line and, for set, the value on the second. Input goes directly to Rust through file descriptor 0. Avoid command-line secrets, shell history and plaintext input files. The child inherits remaining stdin. Each input is 1–4096 bytes without NUL or LF. Each vault holds up to 128 keys and 96 KiB of values.
+Use a strong, unique passphrase. The first prompt sets it without confirmation. There is no recovery mechanism. Each subsequent operation reads it again. For pipes, provide the passphrase on the first line and, for set, the value on the second. Input goes directly to Rust through file descriptor 0. Avoid command-line secrets, shell history and plaintext input files. When credentials arrive through a pipe or file, the child receives EOF on stdin. For interactive use Sable clears queued terminal input before launch. Each input is 1–4096 bytes without NUL or LF. Each vault holds up to 128 keys and 96 KiB of values.
 
 The default vault lives in the current directory. Use `sable -p dev init` and `sable -p dev set TOKEN` for an independent vault under `.sable/dev/`. Set `default_profile = "dev"` in an optional `sable.toml` to select it automatically. An explicit profile wins. Use private, trusted directories and back up the vault and log together while idle. The working directory, profile directories and config must be owned by the effective user and deny group and other writes. Sable rejects linked profiles and requires single-link, owner-only regular files for the vault, lock and audit log (normally mode 0600). Config files and individual audit records are limited to 64 KiB. Review changes to the config before running a command, since the default profile determines which credentials the child receives.
+
+## Team vaults
+
+Use a private terminal without recording or scrollback retention. The first command prints **all three bearer shares once**. Give each recipient a separate share through a secure channel. Anyone with two can open this profile.
+
+```sh
+sable -p staging init --threshold 2 --shares 3
+sable -p staging set TOKEN
+sable -p staging run -- printenv TOKEN
+sable -p staging rekey --threshold 3 --shares 5 --rotate-root
+sable -p staging audit verify
+```
+
+Each operation prompts for the current threshold of distinct shares, one per line. For set, supply the secret value next. For run, supply exactly the requested quorum. Do not paste ahead of prompts. Rust checks each share's checksum, vault prefix, policy and index before reconstruction. There is no recovery if fewer than k shares survive.
+
+Rekey accepts a passphrase vault or the current quorum and issues a fresh set. Both numbers are required and must satisfy 2 ≤ threshold ≤ shares ≤ 255. Keep the previous credentials until the command succeeds and a new quorum verifies the log. Direct output to regular files or null devices is rejected. A pipe can still record shares. Avoid shell tracing, CI logs and untrusted consumers.
+
+**Use `--rotate-root` when removing access.** Ordinary `rekey` replaces the wrapping key and shares only. An old header and its quorum or passphrase can still recover the retained root. Adding `--rotate-root` creates a fresh root, vault ID, payload key and audit key. It preserves the prior log and the secret values. Replace any exposed credentials at their issuers as well. Neither operation invalidates copies of previous vaults or prevents rollback of both files.
+
+The operator issuing shares sees the entire set. Indices identify submitted shares, not individual people. Confirm receipt separately and verify the new quorum before retiring the previous one. Use a trusted terminal or a pipe with a trusted recipient. A successful pipe write does not establish delivery to a teammate.
+
+## Upgrading SBL1
+
+Back up the matching vault and audit log together while idle. Run `sable migrate` in the original directory with the existing passphrase, then `sable audit verify`. For named profiles, include `-p NAME` before each command. Migration is explicit and preserves the original log prefix. You can then use `sable rekey --threshold 2 --shares 3 --rotate-root` to replace passphrase access with threshold access.
 
 ## Threat model
 
@@ -39,9 +63,9 @@ The broker never converts decrypted values into Python objects. A Python **child
 
 ## Storage and audit
 
-The 58-byte SBL1 header uses little-endian version 1 (u16), Argon2id memory in KiB, iterations and lanes (three u32 values fixed at 65536, 3 and 1), a 16-byte random salt and a 24-byte nonce. HKDF-SHA256 separates vault and audit keys. XChaCha20-Poly1305 authenticates the full header and encrypts CBOR followed by a 16-byte tag.
+SBL2 uses a random root key, one authenticated key slot and separate HKDF-SHA256 vault and audit keys. The encrypted CBOR payload authenticates the full header. See [the envelope and migration design](docs/adr/003-envelope-encryption-and-rekeying.md) and [threshold arithmetic and share handling](docs/adr/004-constant-time-gf256-shamir.md).
 
-Each INIT, SET, DELETE or RUN appends one JSON line to `.sable.audit.jsonl`. RUN records an attempted launch before spawning, with the executable only. Entries expose UTC Unix seconds, numeric UID, key names and action. The field `entry_hmac` contains a keyed BLAKE3 MAC over the previous digest's hex text and compact JSON payload, rather than the HMAC construction. Genesis uses an empty predecessor. Verification reports the first inconsistent line. Listing and verification are read-only.
+Each INIT, INIT_SHAMIR, MIGRATE, REKEY, ROTATE_ROOT, SET, DELETE or RUN appends one JSON line to `.sable.audit.jsonl`. RUN records an attempted launch before spawning, with the executable only. Entries expose UTC Unix seconds, numeric UID, key names, action, applicable threshold policy and submitted share indices. REKEY and ROTATE_ROOT record the new policy and the indices used to open the previous slot. The field `entry_hmac` contains a keyed BLAKE3 MAC over the previous digest's hex text and compact JSON payload, rather than the HMAC construction. Genesis uses an empty predecessor. Verification reports the first inconsistent line. Listing and verification are read-only.
 
 A profile lock serializes writers. Sable syncs `.sable.vault.tmp`, appends and syncs the audit line, then renames the temporary file over `.sable.vault` and syncs the directory. The rename is atomic. The two files do not form one atomic transaction. After interruption, preserve all files, including any temporary vault. Once audit commit begins, an error leaves the synced encrypted candidate in place for recovery. Never promote it without checking the matching audit chain in an isolated copy. A stale temporary file blocks writes and a chain mismatch blocks access. Restore a known-good matching pair in a clean directory and verify it before use.
 

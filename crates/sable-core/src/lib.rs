@@ -1,46 +1,73 @@
 mod audit;
 mod crypto;
 mod runner;
+mod shamir;
+mod share;
 mod storage;
+pub use shamir::{Quorum, ShareError};
 mod vault;
 use anyhow::{bail, ensure, Result};
 use crypto::Locked;
 use std::{fs::OpenOptions, path::Path};
 use vault::{Secret, State, Vault};
+// FD 0 and terminal settings are process-wide, including while PyO3 releases
+// the GIL. Hold one guard across the complete credential exchange.
+static SESSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 struct Echo(libc::termios);
-impl Drop for Echo {
-    fn drop(&mut self) {
+impl Echo {
+    fn hide() -> Result<Option<Self>> {
         unsafe {
-            libc::tcsetattr(0, libc::TCSANOW, &self.0);
-        }
-        eprintln!();
-    }
-}
-fn input(label: &str) -> Result<(Locked, usize)> {
-    let mut b = Locked::new(4097)?;
-    let _guard = unsafe {
-        if libc::isatty(0) == 1 {
+            if libc::isatty(0) != 1 {
+                return Ok(None);
+            }
             let mut t = std::mem::zeroed();
             ensure!(
                 libc::tcgetattr(0, &mut t) == 0,
                 "cannot read terminal settings"
             );
-            let guard = Echo(t);
-            t.c_lflag &= !libc::ECHO;
+            let saved = Self(t);
+            t.c_lflag &= !(libc::ECHO | libc::ECHONL);
             ensure!(
                 libc::tcsetattr(0, libc::TCSANOW, &t) == 0,
                 "cannot hide input"
             );
-            eprint!("{label}: ");
-            Some(guard)
-        } else {
-            None
+            Ok(Some(saved))
         }
-    };
+    }
+}
+impl Drop for Echo {
+    fn drop(&mut self) {
+        // Do not leave pasted bearer shares queued for the caller's shell.
+        // TCSAFLUSH also waits for output to drain and can deadlock on a PTY.
+        unsafe {
+            libc::tcflush(0, libc::TCIFLUSH);
+        }
+        while unsafe { libc::tcsetattr(0, libc::TCSANOW, &self.0) } != 0 {
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+    }
+}
+fn input(label: &str) -> Result<(Locked, usize)> {
+    use std::io::Write;
+    let mut b = Locked::new(4097)?;
+    let tty = unsafe { libc::isatty(0) } == 1;
+    if tty {
+        let mut t = unsafe { std::mem::zeroed::<libc::termios>() };
+        ensure!(
+            unsafe { libc::tcgetattr(0, &mut t) } == 0 && t.c_lflag & libc::ECHO == 0,
+            "input masking unavailable"
+        );
+        write!(std::io::stderr(), "{label}: ")?;
+    }
     for i in 0..b.len() {
         let n = unsafe { libc::read(0, b.as_mut_ptr().add(i).cast(), 1) };
         ensure!(n >= 0, "input failed");
         if n == 0 || b[i] == b'\n' {
+            if tty {
+                writeln!(std::io::stderr())?;
+            }
             ensure!(i > 0, "empty input");
             return Ok((b, i));
         }
@@ -49,14 +76,27 @@ fn input(label: &str) -> Result<(Locked, usize)> {
     bail!("input exceeds 4096 bytes")
 }
 pub enum Action {
-    Init,
+    Init(Option<Quorum>),
+    Rekey(Quorum),
+    RotateRoot(Quorum),
+    Migrate,
     Set(String),
     Delete(String),
     List,
     Run(Vec<String>),
     Verify,
 }
+fn valid_key(k: &str) -> bool {
+    !k.is_empty()
+        && k.len() <= 128
+        && k.bytes()
+            .enumerate()
+            .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
+}
 pub fn execute(root: &Path, action: Action) -> Result<(Vec<String>, i32)> {
+    let _session = SESSION
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("broker session already active"))?;
     let lim = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -69,16 +109,18 @@ pub fn execute(root: &Path, action: Action) -> Result<(Vec<String>, i32)> {
     let log = root.join(".sable.audit.jsonl");
     if let Action::Set(k) | Action::Delete(k) = &action {
         ensure!(
-            !k.is_empty()
-                && k.len() <= 128
-                && k.bytes().enumerate().all(|(i, b)| b == b'_'
-                    || b.is_ascii_alphabetic()
-                    || (i > 0 && b.is_ascii_digit())),
+            valid_key(k) && !share::looks_like_share(k.as_bytes()),
             "invalid environment key"
         );
     }
     if let Action::Run(args) = &action {
         ensure!(!args.is_empty() && !args[0].is_empty(), "missing command");
+        ensure!(
+            !args
+                .iter()
+                .any(|arg| share::looks_like_share(arg.as_bytes())),
+            "unexpected share in command"
+        );
     }
     storage::directory(root)?;
     let lock = storage::open(
@@ -86,27 +128,45 @@ pub fn execute(root: &Path, action: Action) -> Result<(Vec<String>, i32)> {
         OpenOptions::new().create(true).write(true),
     )?;
     fs2::FileExt::lock_exclusive(&lock)?;
-    let init = matches!(action, Action::Init);
+    let init = matches!(action, Action::Init(_));
+    let snapshot =
+        || -> Result<_> { Ok((storage::Stamp::read(&path)?, storage::Stamp::read(&log)?)) };
+    let original = snapshot()?;
+    let ensure_current = || -> Result<()> {
+        ensure!(
+            snapshot()? == original,
+            "vault or audit file changed during operation"
+        );
+        Ok(())
+    };
     if init {
         ensure!(
-            !path.try_exists()? && !log.try_exists()?,
+            original.0.is_none() && original.1.is_none(),
             "already initialized"
-        )
+        );
     } else {
-        ensure!(path.is_file(), "vault not initialized")
+        ensure!(original.0.is_some(), "vault not initialized");
     }
-    let (pass, n) = input("Master passphrase")?;
-    let v = if init {
-        Vault::new(&pass[..n])?
+    let echo = if matches!(action, Action::Init(Some(_))) {
+        None
     } else {
-        Vault::open(&path, &pass[..n])?
+        Echo::hide()?
     };
-    drop(pass);
+    let pass = if matches!(action, Action::Init(None) | Action::Migrate) {
+        Some(input("Master passphrase")?)
+    } else {
+        None
+    };
+    let provided = pass.as_ref().map(|(p, n)| &p[..*n]);
+    let v = match action {
+        Action::Init(Some(q)) => Vault::create(Some(q), &[], None)?,
+        Action::Init(None) => Vault::new(provided.unwrap())?,
+        _ => Vault::open(&path, provided, matches!(action, Action::Migrate))?,
+    };
     let mut state: State = if init {
         State::default()
     } else {
-        cbor4ii::serde::from_slice(&v.plain)
-            .map_err(|_| anyhow::anyhow!("invalid vault payload"))?
+        State::decode(&v.plain, matches!(action, Action::Migrate))?
     };
     let mut audit_file = if init {
         None
@@ -121,11 +181,37 @@ pub fn execute(root: &Path, action: Action) -> Result<(Vec<String>, i32)> {
         audit::verify_chain(&mut file, &v.keys[32..], &state)?;
         Some(file)
     };
+    ensure_current()?;
+    let replacement = match action {
+        Action::Rekey(q) => Some(Vault::create(Some(q), &[], Some(&v))?),
+        Action::RotateRoot(q) => {
+            // Keep only the former audit subkey. New ID, root, KEK and signing key.
+            state.retired.push(vault::Legacy {
+                count: state.count,
+                key: &v.keys[32..],
+            });
+            Some(Vault::create(Some(q), &[], None)?)
+        }
+        Action::Migrate => {
+            state.legacy = Some(vault::Legacy {
+                count: state.count,
+                key: &v.keys[32..],
+            });
+            Some(Vault::new(provided.unwrap())?)
+        }
+        _ => None,
+    };
+    drop(pass);
+    let writer = replacement.as_ref().unwrap_or(&v);
     let names = || state.secrets.keys().cloned().collect::<Vec<_>>();
     let value;
     let mut args = None;
     let (event, keys) = match action {
-        Action::Init => ("INIT", vec![]),
+        Action::Init(None) => ("INIT", vec![]),
+        Action::Init(Some(_)) => ("INIT_SHAMIR", vec![]),
+        Action::Rekey(_) => ("REKEY", vec![]),
+        Action::Migrate => ("MIGRATE", vec![]),
+        Action::RotateRoot(_) => ("ROTATE_ROOT", vec![]),
         Action::Verify => return Ok((vec![], 0)),
         Action::List => return Ok((names(), 0)),
         Action::Delete(k) => {
@@ -135,6 +221,10 @@ pub fn execute(root: &Path, action: Action) -> Result<(Vec<String>, i32)> {
         Action::Set(k) => {
             let n;
             (value, n) = input("Secret value")?;
+            ensure!(
+                !share::looks_like_share(&value[..n]),
+                "unexpected share in secret input"
+            );
             let old = state.secrets.get(&k);
             let item = Secret {
                 value: &value[..n],
@@ -154,9 +244,20 @@ pub fn execute(root: &Path, action: Action) -> Result<(Vec<String>, i32)> {
             ("RUN", names())
         }
     };
+    drop(echo);
     let command = args.as_ref().map(|a| a[0].clone());
-    let line = audit::prepare(&v.keys[32..], &mut state, event, command, keys)?;
-    v.save(&path, &state, || {
+    let line = audit::prepare(
+        &writer.keys[32..],
+        &mut state,
+        event,
+        command,
+        keys,
+        writer.quorum,
+        &v.indices,
+    )?;
+    ensure_current()?;
+    writer.save(&path, &state, || {
+        ensure_current()?;
         let mut file = match audit_file.take() {
             Some(file) => file,
             None => storage::open(&log, OpenOptions::new().create_new(true).append(true))?,

@@ -1,0 +1,2 @@
+{"payload":{"timestamp":1798354378,"actor":501,"action":"INIT","command":null,"keys":[],"prev_hash":""},"entry_hmac":"6de7191877a860c2ada9b70bc1f20040a44e32e9a3bb3da00bccddd9f1f5468b"}
+{"payload":{"timestamp":1798354379,"actor":501,"action":"SET","command":null,"keys":["TOKEN"],"prev_hash":"6de7191877a860c2ada9b70bc1f20040a44e32e9a3bb3da00bccddd9f1f5468b"},"entry_hmac":"d15793d2e5482e139c85d384adacbc494dfee53a216fffe20437b63e5ce1af84"}
