@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Sable 2.1 configuration",
+  "description": "An optional default profile and key-presence policies. The selected check must have 1 to 128 distinct required names after merging.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "default_profile": { "$ref": "#/$defs/profile" },
+    "policy": { "$ref": "#/$defs/rule" },
+    "profiles": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/profile" },
+      "additionalProperties": { "$ref": "#/$defs/rule" }
+    }
+  },
+  "$defs": {
+    "profile": { "type": "string", "pattern": "^[a-z0-9_-]{1,48}$" },
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "required": {
+          "description": "Case-sensitive environment variable names only.",
+          "type": "array",
+          "uniqueItems": true,
+          "maxItems": 128,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$",
+            "not": { "pattern": "^[Ss][Bb][Ll][Ss][Hh]1[A-Za-z0-9]{70}$" }
+          }
+        },
+        "public_key": {
+          "description": "Ed25519 public verification key printed by sable inventory. A global or profile pin is required for CI.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    }
+  }
+}

@@ -1,9 +1,11 @@
 [package]
 name="sable-core"
-version="2.0.0"
+version="2.1.0"
 edition="2021"
 
 [dependencies]
+ed25519-dalek = { version = "3", features = ["zeroize"] }
+hex = "0.4"
 bech32="0.11"
 thiserror="2"
 
@@ -23,6 +25,6 @@ blake3="1"
 fs2="0.4"
 aho-corasick="1"
 base64="0.22"
-[dev-dependencies]
 tempfile="3"
+[dev-dependencies]
 proptest="1"

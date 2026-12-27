@@ -1,0 +1,18 @@
+#:schema ./docs/sable.schema.json
+# Copy to sable.toml. Never add secret values or shares.
+# Configure the trusted public_key for each checked profile before CI.
+# default_profile = "dev"
+
+[policy]
+required = ["DATABASE_URL"]
+# For the root vault, paste the 64 hex characters from sable inventory.
+# public_key = "..."
+
+[profiles.dev]
+required = []
+# public_key = "..."
+
+[profiles.prod]
+required = ["STRIPE_KEY", "WEBHOOK_SECRET"]
+# Pin the output of sable -p prod inventory from a trusted machine.
+# public_key = "..."

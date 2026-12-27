@@ -68,8 +68,41 @@ fn run_command(py: Python, root: PathBuf, args: Vec<String>) -> PyResult<i32> {
 fn verify_audit(py: Python, root: PathBuf) -> PyResult<()> {
     invoke(py, root, Action::Verify).map(drop)
 }
+#[pyfunction]
+fn refresh_inventory(py: Python, root: PathBuf) -> PyResult<String> {
+    let (keys, _) = invoke(py, root, Action::Inventory)?;
+    keys.into_iter()
+        .next()
+        .ok_or_else(|| PyRuntimeError::new_err("missing inventory key"))
+}
+
+#[pyfunction]
+#[pyo3(signature=(root,required,pin,inventory_only,*,allow_unpinned=false,expected_sha256=None))]
+fn check_policy(
+    py: Python,
+    root: PathBuf,
+    required: Vec<String>,
+    pin: Option<String>,
+    inventory_only: bool,
+    allow_unpinned: bool,
+    expected_sha256: Option<String>,
+) -> PyResult<Vec<String>> {
+    py.detach(move || {
+        sable_core::check(
+            &root,
+            &required,
+            pin.as_deref(),
+            inventory_only,
+            allow_unpinned,
+            expected_sha256.as_deref(),
+        )
+    })
+    .map_err(|err| PyRuntimeError::new_err(err.to_string()))
+}
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(check_policy, m)?)?;
+    m.add_function(wrap_pyfunction!(refresh_inventory, m)?)?;
     m.add_function(wrap_pyfunction!(migrate, m)?)?;
     m.add_function(wrap_pyfunction!(rekey, m)?)?;
     m.add_function(wrap_pyfunction!(init_vault, m)?)?;

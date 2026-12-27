@@ -25,6 +25,43 @@ Use a strong, unique passphrase. The first prompt sets it without confirmation. 
 
 The default vault lives in the current directory. Use `sable -p dev init` and `sable -p dev set TOKEN` for an independent vault under `.sable/dev/`. Set `default_profile = "dev"` in an optional `sable.toml` to select it automatically. An explicit profile wins. Use private, trusted directories and back up the vault and log together while idle. The working directory, profile directories and config must be owned by the effective user and deny group and other writes. Sable rejects linked profiles and requires single-link, owner-only regular files for the vault, lock and audit log (normally mode 0600). Config files and individual audit records are limited to 64 KiB. Review changes to the config before running a command, since the default profile determines which credentials the child receives.
 
+## Check required keys in CI
+
+`sable check` checks **key presence** without prompting, unsealing the vault, decrypting values or writing files. Start with [sable.example.toml](sable.example.toml) and the [editor schema](docs/sable.schema.json). Commit your policy as `sable.toml`. Use names only.
+
+```toml
+[policy]
+required = ["DATABASE_URL"]
+
+[profiles.prod]
+required = ["STRIPE_KEY"]
+# public_key = "paste the 64 lowercase hex digits here"
+```
+
+The selected profile inherits global names. This example requires both keys in prod. A profile pin overrides the global pin. Once named rules exist, selecting an undeclared named profile fails. The root vault uses only the global rule. Explicit `-p` takes precedence over `default_profile`. Each list must contain unique names. Every declared profile must have 1–128 names after merging. A check requires a public key by default. The editor schema covers syntax, and the CLI enforces the merged policy.
+
+1. On a trusted machine, run `sable -p prod inventory` and unlock once. Paste the printed public key into `[profiles.prod]` as `public_key`. Protect policy changes through review. For a root vault, omit `-p prod` and use `[policy]`.
+2. Supply the current signed `.sable/prod/.sable.inventory.json` and matching encrypted `.sable/prod/.sable.vault` to the job with owner-only permissions. Keep them out of Git. The inventory reveals key names. CI needs no audit log, passphrase or shares.
+3. Run a trusted, installed CLI from a protected workflow. Choose the profile explicitly. Keep the expected SHA-256 digests in protected release metadata, independently of the files under test. The example expects lowercase hex SHA-256 values computed over the exact approved files. Do not compute expected digests from the untrusted checkout or downloaded artifact during verification.
+
+```sh
+sable -p prod check --json \
+  --policy-sha256 "${SABLE_POLICY_SHA256:?}" \
+  --inventory-sha256 "${SABLE_INVENTORY_SHA256:?}"
+```
+
+Add `--inventory-only` if the job receives only the inventory. That mode requires a pin and skips the vault comparison. Both SHA-256 options are optional, but **the signing key alone cannot establish freshness**. Without the protected inventory digest an old signed snapshot can pass, including a complete old pair in vault mode. Without an independently trusted policy, someone able to edit the TOML can weaken requirements or change the pin. Keep the digests current when publishing a new release.
+
+For local drift checks only, `sable check --allow-unpinned` permits a missing pin with a matching vault. It cannot override an existing pin or combine with JSON, inventory-only mode, digest checks or `--require-pin`. The latter remains accepted for compatibility.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Every required name is present |
+| 1 | At least one required name is missing |
+| 2 | Invalid configuration, missing artifact, unsafe file, wrong pin, invalid signature or mismatched vault |
+
+New writes refresh the signed inventory automatically, including run events. The current inventory format is version 2. It signs the profile name and requires the exact generated JSON bytes. Refresh earlier preview inventories with `sable inventory` in the correct profile. Do not reformat the artifact or change its line endings. Existing SBL2 vaults can use `sable inventory` to bootstrap or repair it. A normal rekey keeps the pin. After `--rotate-root`, verify and update the public key through the trusted setup step. See [the inventory design](docs/adr/005-signed-inventory.md) for recovery and trust limits.
+
 ## Team vaults
 
 Use a private terminal without recording or scrollback retention. The first command prints **all three bearer shares once**. Give each recipient a separate share through a secure channel. Anyone with two can open this profile.
@@ -53,7 +90,7 @@ Back up the matching vault and audit log together while idle. Run `sable migrate
 
 | Risk | Control and remaining exposure |
 | --- | --- |
-| Accidental .env commits and backups | Sable writes encrypted vault data and plaintext audit metadata. Keep values out of key names, executable paths and arguments. The child can write its own files. |
+| Accidental .env commits and backups | Sable writes encrypted vault data, plaintext audit metadata and a signed inventory of key names. Keep values out of key names, executable paths and arguments. The child can write its own files. |
 | Swap and crash dumps | Rust locks input, master and derived key buffers, CBOR plaintext pages and output pipe buffers with mlock and wipes them before unlocking. Lock failure aborts the operation. RLIMIT_CORE is set to zero for the broker and inherited by the child. The 64 MiB Argon2 workspace is wiped on drop but remains pageable. Library scratch space, environment copies, the matcher, OS buffers and child memory can still contain plaintext. |
 | Logs and tracebacks | Separate filters replace exact raw, standard and URL-safe Base64 (padded or unpadded), and common URL component, path and form encodings on stdout and stderr, including across reads. Filtering can delay up to the longest pattern minus one byte per stream. Other encodings, split streams, direct terminal writes, files and network traffic bypass it. |
 | Metadata and audit edits | The authenticated header protects format and KDF choices. Each audit entry links to its predecessor. The encrypted vault anchors the count and tip. Rolling both files back together, or forging records with the passphrase, is outside this model. |

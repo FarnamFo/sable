@@ -1,5 +1,7 @@
 mod audit;
 mod crypto;
+mod inventory;
+pub use inventory::check;
 mod runner;
 mod shamir;
 mod share;
@@ -85,6 +87,7 @@ pub enum Action {
     List,
     Run(Vec<String>),
     Verify,
+    Inventory,
 }
 fn valid_key(k: &str) -> bool {
     !k.is_empty()
@@ -173,9 +176,10 @@ pub fn execute(root: &Path, action: Action) -> Result<(Vec<String>, i32)> {
     } else {
         let mut file = storage::open(
             &log,
-            OpenOptions::new()
-                .read(true)
-                .append(!matches!(action, Action::List | Action::Verify)),
+            OpenOptions::new().read(true).append(!matches!(
+                action,
+                Action::List | Action::Verify | Action::Inventory
+            )),
         )
         .map_err(|_| anyhow::anyhow!("audit unavailable or unsafe at line 1"))?;
         audit::verify_chain(&mut file, &v.keys[32..], &state)?;
@@ -212,6 +216,7 @@ pub fn execute(root: &Path, action: Action) -> Result<(Vec<String>, i32)> {
         Action::Rekey(_) => ("REKEY", vec![]),
         Action::Migrate => ("MIGRATE", vec![]),
         Action::RotateRoot(_) => ("ROTATE_ROOT", vec![]),
+        Action::Inventory => return Ok((vec![v.refresh_inventory(root, &state)?], 0)),
         Action::Verify => return Ok((vec![], 0)),
         Action::List => return Ok((names(), 0)),
         Action::Delete(k) => {

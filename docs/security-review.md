@@ -2,6 +2,19 @@
 
 This source review covered the Unix Rust core, PyO3 interface, profile selection, command-line handling, installed dependencies and failure behavior. Tests use synthetic data in fresh directories. No production credentials or existing user vaults are needed. This is a developer review on macOS, without independent assurance or power-loss testing.
 
+## Sable 2.1 policy review
+
+| Finding | Change and regression coverage |
+| --- | --- |
+| An unpinned job could trust a replacement signing identity | Require a pin by default in Python and Rust. Reject incompatible local override flags and test direct calls to the native binding. |
+| A valid snapshot could be reused for a different profile | Sign and check the profile, including the root distinction. Test copied pairs under identical policy pins and edits to the signed profile. |
+| Old snapshots and relaxed policies could be selected by an untrusted job input | Support independent policy and inventory SHA-256 expectations. Test both verification modes using a previous valid pair and a changed policy. Enforcement depends on trusted release metadata. |
+| Invalid merged rules could be left unnoticed in a different profile | Validate the default and every declared profile. Reject ambiguous names, duplicate lists, unknown settings, invalid cardinality and share-shaped policy names. |
+| Readers accepted alternate JSON representations and unsafe file inputs | Require canonical signed inventory bytes. Test positional arrays, unknown and duplicate fields, hard links, symlinks, FIFOs, writable files and policy changes during checks. |
+| Signed data was staged before the associated vault commit | Only write the signed bytes after the vault commit. Check staged and destination file identity and test interrupted publication. |
+
+Read [the signed inventory decision](adr/005-signed-inventory.md) for remaining trust assumptions. This is a developer review with synthetic fixtures, not independent assurance.
+
 ## SBL2 review
 
 The v2 pass covers share parsing, Shamir functional correctness, rekeying, migration, audit verification and process handoff. All fixtures are disposable. The v1 fixture was created by the original broker with the test passphrase `legacy`. The checks below supplement the original review.

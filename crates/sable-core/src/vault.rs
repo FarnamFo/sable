@@ -96,11 +96,20 @@ const WRAP: usize = 65;
 const TAG: usize = 97;
 const SLOT: usize = 113;
 const HEADER: usize = 137;
+pub(crate) const MAX_FILE: u64 = (HEADER + MAX + 16) as u64;
+fn digest(header: &[u8], ciphertext: &[u8], tag: &[u8]) -> blake3::Hash {
+    blake3::Hasher::new()
+        .update(header)
+        .update(ciphertext)
+        .update(tag)
+        .finalize()
+}
 type Header = [u8; HEADER];
 pub struct VaultRootKey(Locked);
 struct KeyEncryptionKey(Locked);
 pub struct Vault {
     header: Header,
+    file_digest: Option<blake3::Hash>,
     root: Option<VaultRootKey>,
     pub keys: Locked,
     pub plain: Locked,
@@ -179,6 +188,7 @@ impl Vault {
             keys: subkeys(&root.0)?,
             root: Some(root),
             header,
+            file_digest: None,
             plain: Locked::new(1)?,
             quorum: q,
             issued,
@@ -234,6 +244,7 @@ impl Vault {
         file.read_exact(&mut plain)?;
         let mut tag = [0; 16];
         file.read_exact(&mut tag)?;
+        let file_digest = Some(digest(&header[..size], &plain, &tag));
         XChaCha20Poly1305::new((&keys[..32]).into())
             .decrypt_in_place_detached(
                 (&header[size - 24..size]).into(),
@@ -244,6 +255,7 @@ impl Vault {
             .map_err(|_| anyhow!("vault authentication failed"))?;
         Ok(Self {
             header,
+            file_digest,
             root,
             keys,
             plain,
@@ -251,6 +263,20 @@ impl Vault {
             indices,
             issued: None,
         })
+    }
+    pub fn refresh_inventory(&self, dir: &Path, state: &State) -> Result<String> {
+        crate::inventory::Pending::prepare(
+            dir,
+            &self
+                .root
+                .as_ref()
+                .ok_or_else(|| anyhow!("migrate first"))?
+                .0,
+            state,
+            self.file_digest
+                .ok_or_else(|| anyhow!("missing vault digest"))?,
+        )?
+        .publish()
     }
     pub fn save(
         &self,
@@ -268,6 +294,16 @@ impl Vault {
         let tag = XChaCha20Poly1305::new((&self.keys[..32]).into())
             .encrypt_in_place_detached((&header[SLOT..]).into(), &header, &mut buf[..size])
             .map_err(|_| anyhow!("encryption failed"))?;
+        let inventory = crate::inventory::Pending::prepare(
+            path.parent().unwrap(),
+            &self
+                .root
+                .as_ref()
+                .ok_or_else(|| anyhow!("migrate first"))?
+                .0,
+            state,
+            digest(&header, &buf[..size], &tag),
+        )?;
         let tmp = path.with_extension("vault.tmp");
         let mut f = OpenOptions::new()
             .create_new(true)
@@ -291,10 +327,14 @@ impl Vault {
                 crate::storage::Stamp::read(&tmp)?.as_ref() == Some(&candidate),
                 "temporary vault changed during share handoff"
             );
+            inventory.validate()?;
             committing = true;
             commit_log()?;
             fs::rename(&tmp, path)?;
             File::open(path.parent().unwrap())?.sync_all()?;
+            inventory.publish().map_err(|_| {
+                anyhow!("vault committed but inventory publish failed. Run sable inventory")
+            })?;
             Ok(())
         })();
         if result.is_err() && !committing && f.metadata().is_ok_and(|meta|
