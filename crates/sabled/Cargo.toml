@@ -1,0 +1,11 @@
+[package]
+name="sabled"
+version="3.0.0"
+edition="2021"
+
+[dependencies]
+sable-core={path="../sable-core"}
+anyhow="1"
+tokio={version="1",features=["rt-multi-thread","signal","macros","time","net","io-util","sync"]}
+libc="0.2"
+fs2="0.4"

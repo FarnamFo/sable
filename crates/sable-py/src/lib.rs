@@ -101,6 +101,8 @@ fn check_policy(
 }
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(daemon, m)?)?;
+    m.add_function(wrap_pyfunction!(leased_run, m)?)?;
     m.add_function(wrap_pyfunction!(check_policy, m)?)?;
     m.add_function(wrap_pyfunction!(refresh_inventory, m)?)?;
     m.add_function(wrap_pyfunction!(migrate, m)?)?;
@@ -112,4 +114,27 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_command, m)?)?;
     m.add_function(wrap_pyfunction!(verify_audit, m)?)?;
     Ok(())
+}
+#[pyfunction]
+fn daemon(
+    py: Python,
+    root: PathBuf,
+    op: String,
+    arg: String,
+    ttl: u64,
+) -> PyResult<(String, Option<String>)> {
+    py.detach(move || sable_core::rpc::call(&root, &op, &arg, ttl))
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+#[pyfunction]
+fn leased_run(
+    py: Python,
+    root: PathBuf,
+    args: Vec<String>,
+    role: String,
+    ttl: u64,
+) -> PyResult<i32> {
+    py.detach(move || sable_core::rpc::try_run(&root, &args, Some(&role), ttl))
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
+        .ok_or_else(|| PyRuntimeError::new_err("daemon required"))
 }

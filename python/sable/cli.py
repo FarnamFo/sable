@@ -1,4 +1,6 @@
 import json
+import re
+import time
 from pathlib import Path
 
 import typer
@@ -115,8 +117,25 @@ def list_keys(ctx: typer.Context):
 
 
 @app.command(context_settings={"ignore_unknown_options": True})
-def run(ctx: typer.Context, command: list[str]):
+def run(
+    ctx: typer.Context,
+    command: list[str],
+    lease: str | None = typer.Option(None, "--lease"),
+    ttl: str | None = typer.Option(None, "--ttl"),
+):
     """Run a child with all keys. Put -- before the executable."""
+    if lease is not None:
+        match = re.fullmatch(
+            r"([1-9][0-9]{0,4})([smh]?)", ttl if ttl is not None else "10m"
+        )
+        if not match:
+            raise typer.BadParameter("use a duration such as 30s or 10m")
+        seconds = int(match[1]) * {"": 1, "s": 1, "m": 60, "h": 3600}[match[2]]
+        if seconds > 86400:
+            raise typer.BadParameter("maximum TTL is 24h")
+        raise typer.Exit(call(_core.leased_run, ctx.obj, command, lease, seconds))
+    if ttl is not None:
+        raise typer.BadParameter("--ttl requires --lease")
     raise typer.Exit(call(_core.run_command, ctx.obj, command))
 
 
@@ -221,3 +240,44 @@ def check(
             typer.echo(f"{label}: all {len(required)} required keys present")
     if missing:
         raise typer.Exit(1)
+
+
+leases = typer.Typer(no_args_is_help=True)
+app.add_typer(leases, name="leases")
+
+
+@app.command()
+def unseal(ctx: typer.Context):
+    """Unlock this profile in sabled."""
+    typer.echo(call(_core.daemon, ctx.obj, "unseal", "", 0)[0])
+
+
+@app.command()
+def seal(ctx: typer.Context):
+    """Seal the local daemon."""
+    typer.echo(call(_core.daemon, ctx.obj, "seal", "", 0)[0])
+
+
+@app.command()
+def status(ctx: typer.Context):
+    """Report daemon seal state."""
+    typer.echo(call(_core.daemon, ctx.obj, "status", "", 0)[0])
+
+
+@leases.command("ls")
+def list_leases(ctx: typer.Context):
+    """Show lease IDs, templates, holder PIDs and remaining lifetimes."""
+    rows = json.loads(call(_core.daemon, ctx.obj, "list", "", 0)[0])
+    typer.echo("ID                                ROLE  PID  TTL")
+    for row in rows:
+        typer.echo(
+            f"{row['id']}  {row['role']}  {row['holder_pid']}  {max(0, row['expires_at'] // 1000 - int(time.time()))}s"
+        )
+
+
+@leases.command()
+def revoke(ctx: typer.Context, lease_id: str):
+    """Revoke a lease and disconnect its sessions."""
+    if not re.fullmatch("[0-9a-f]{32}", lease_id):
+        raise typer.BadParameter("invalid lease ID")
+    typer.echo(call(_core.daemon, ctx.obj, "revoke", lease_id, 0)[0])

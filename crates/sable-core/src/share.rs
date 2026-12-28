@@ -38,12 +38,21 @@ pub fn emit(id: &[u8], q: Quorum, rows: &[u8]) -> Result<()> {
     out.flush()?;
     Ok(())
 }
-pub fn collect(id: &[u8], q: Quorum) -> Result<(Locked, Vec<u8>)> {
+pub fn collect(id: &[u8], q: Quorum, remote: Option<&[u8]>) -> Result<(Locked, Vec<u8>)> {
+    if let Some(lines) = remote {
+        ensure!(lines.len() == q.k as usize * 76, "wrong share count");
+    }
     let mut rows = Locked::new(q.k as usize * 32)?;
     let mut xs = Vec::new();
     for row in rows.chunks_exact_mut(32) {
-        let (line, len) = input(&format!("Share {} of {}", xs.len() + 1, q.k))?;
-        let x = decode(&line[..len], id, q, &xs, row)?;
+        let local;
+        let line = if let Some(lines) = remote {
+            &lines[xs.len() * 76..][..76]
+        } else {
+            local = input(&format!("Share {} of {}", xs.len() + 1, q.k))?;
+            &local.0[..local.1]
+        };
+        let x = decode(line, id, q, &xs, row)?;
         xs.push(x);
     }
     Ok((combine_shares(q, &xs, &rows)?, xs))
@@ -62,7 +71,7 @@ pub fn looks_like_share(value: &[u8]) -> bool {
     value.len() == 76 && value[..6].eq_ignore_ascii_case(b"sblsh1") && parse(value).is_ok()
 }
 
-fn decode(line: &[u8], id: &[u8], q: Quorum, seen: &[u8], row: &mut [u8]) -> Result<u8> {
+pub(crate) fn decode(line: &[u8], id: &[u8], q: Quorum, seen: &[u8], row: &mut [u8]) -> Result<u8> {
     let checked = parse(line)?;
     let mut raw = Locked::new(SIZE)?;
     let mut bytes = checked.byte_iter();

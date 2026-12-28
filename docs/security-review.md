@@ -2,6 +2,20 @@
 
 This source review covered the Unix Rust core, PyO3 interface, profile selection, command-line handling, installed dependencies and failure behavior. Tests use synthetic data in fresh directories. No production credentials or existing user vaults are needed. This is a developer review on macOS, without independent assurance or power-loss testing.
 
+## Sable 3.0 daemon and lease review
+
+This review covers the local daemon, CLI bridge and lease lifecycle. It assumes a trusted host, UID, runtime directory, application and provider configuration. It does not establish executable identity within a UID. Use separate OS accounts to isolate workloads.
+
+| Area | Hardening and regression coverage |
+| --- | --- |
+| Peer identity | Authenticate both sides before RPC input. Recheck the endpoint before sending credentials. Track the original process through a kernel handle. The Linux container test opens the filesystem gate and checks rejection before the first byte. Rust tests check exit detection before wait. |
+| Lease holder | Check the original process on renewal. Reject requests from a second process and stop renewal before revocation starts. Tests exercise both direct child death and CLI death. |
+| PostgreSQL cleanup | Verify session termination and retry failed cleanup. A second database dependency forces a real DROP ROLE failure. The test verifies NOLOGIN, refusal to renew, eventual cleanup and audit verification. |
+| Local consistency | Pin the unlocked directory and vault, check journal changes before delivery, and recheck audit and vault metadata at commit. Tests cover paired rollback while unlocked, journal changes, socket replacement and a missing vault at seal. |
+| Recovery | Retry authenticated cleanup even if audit verification blocks unseal. Preserve the journal for a later authenticated commit. Test altered and missing journal files, broken audit, process termination, and crashes with live credentials. |
+
+The live tests use PostgreSQL 16 and Redis 7 over disposable loopback connections. They do not validate remote TLS deployments or simulate physical power loss. An unavailable provider, lost journal, complete rollback between sessions or ambiguous remote commit can require manual database reconciliation. Inspect service-side users after an outage. See [daemon lifecycle](adr/005-unix-socket-peer-auth-and-daemon-lifecycle.md) and [lease recovery](adr/006-postgres-dynamic-role-revocation.md).
+
 ## Sable 2.1 policy review
 
 | Finding | Change and regression coverage |

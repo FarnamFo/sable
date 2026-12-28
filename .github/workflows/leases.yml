@@ -1,0 +1,36 @@
+name: Daemon and live leases
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  leases:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build and test Rust
+        run: |
+          cargo fmt --check
+          cargo test --locked --release
+          cargo build --locked --release -p sabled
+      - name: Check foreign peer rejection inside Linux
+        run: |
+          docker run --rm --network none --ulimit memlock=8388608:8388608 \
+            -v "$PWD/target/release/sabled:/sabled:ro" \
+            -v "$PWD/tests/adversarial/linux_peer.py:/test.py:ro" \
+            python:3.12-slim-trixie python /test.py /sabled
+      - name: Test against disposable PostgreSQL and Redis
+        run: |
+          python -m venv .venv
+          source .venv/bin/activate
+          pip install maturin pytest 'psycopg[binary]>=3.2' 'redis>=6' typer rich
+          maturin develop --locked --release
+          docker compose up -d --wait
+          export PG_TEST_PORT=$(docker compose port pg 5432 | cut -d: -f2)
+          export REDIS_TEST_PORT=$(docker compose port redis 6379 | cut -d: -f2)
+          SABLE_LIVE_TESTS=1 pytest -q
+      - if: always()
+        run: docker compose down -v

@@ -1,0 +1,23 @@
+services:
+  pg:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: test-postgres-only
+      POSTGRES_DB: app_db
+    ports: ["127.0.0.1::5432"]
+    tmpfs: [/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d app_db"]
+      interval: 1s
+      timeout: 3s
+      retries: 40
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--requirepass", "test-redis-only", "--save", "", "--appendonly", "no"]
+    ports: ["127.0.0.1::6379"]
+    tmpfs: [/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "test-redis-only", "ping"]
+      interval: 1s
+      timeout: 3s
+      retries: 40

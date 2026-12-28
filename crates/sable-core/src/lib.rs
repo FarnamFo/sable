@@ -1,6 +1,10 @@
 mod audit;
+pub mod broker;
 mod crypto;
 mod inventory;
+pub mod peer;
+pub mod providers;
+pub mod rpc;
 pub use inventory::check;
 mod runner;
 mod shamir;
@@ -100,14 +104,12 @@ pub fn execute(root: &Path, action: Action) -> Result<(Vec<String>, i32)> {
     let _session = SESSION
         .try_lock()
         .map_err(|_| anyhow::anyhow!("broker session already active"))?;
-    let lim = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    ensure!(
-        unsafe { libc::setrlimit(libc::RLIMIT_CORE, &lim) } == 0,
-        "cannot disable core dumps"
-    );
+    no_core()?;
+    if let Action::Run(args) = &action {
+        if let Some(code) = rpc::try_run(root, args, None, 0)? {
+            return Ok((vec![], code));
+        }
+    }
     let path = root.join(".sable.vault");
     let log = root.join(".sable.audit.jsonl");
     if let Action::Set(k) | Action::Delete(k) = &action {
@@ -126,6 +128,15 @@ pub fn execute(root: &Path, action: Action) -> Result<(Vec<String>, i32)> {
         );
     }
     storage::directory(root)?;
+    let _session_lock = if matches!(action, Action::List | Action::Verify | Action::Inventory) {
+        None
+    } else {
+        let guard = broker::guard(root, false)?;
+        if root.join(".sable.leases").try_exists()? && !matches!(action, Action::Run(_)) {
+            bail!("recover pending leases with sabled before modifying the vault");
+        }
+        Some(guard)
+    };
     let lock = storage::open(
         &root.join(".sable.lock"),
         OpenOptions::new().create(true).write(true),
@@ -182,7 +193,12 @@ pub fn execute(root: &Path, action: Action) -> Result<(Vec<String>, i32)> {
             )),
         )
         .map_err(|_| anyhow::anyhow!("audit unavailable or unsafe at line 1"))?;
-        audit::verify_chain(&mut file, &v.keys[32..], &state)?;
+        let pending = audit::verify_chain(&mut file, &v.keys[32..], &state)?;
+        ensure!(
+            pending.is_empty()
+                || matches!(action, Action::List | Action::Verify | Action::Inventory),
+            "unreconciled leases, restore journal and unseal first"
+        );
         Some(file)
     };
     ensure_current()?;
@@ -245,6 +261,14 @@ pub fn execute(root: &Path, action: Action) -> Result<(Vec<String>, i32)> {
             ("SET", vec![k])
         }
         Action::Run(a) => {
+            let names = || {
+                state
+                    .secrets
+                    .keys()
+                    .filter(|k| !broker::reserved(k))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
             args = Some(a);
             ("RUN", names())
         }
@@ -259,6 +283,7 @@ pub fn execute(root: &Path, action: Action) -> Result<(Vec<String>, i32)> {
         keys,
         writer.quorum,
         &v.indices,
+        None,
     )?;
     ensure_current()?;
     writer.save(&path, &state, || {
@@ -270,11 +295,25 @@ pub fn execute(root: &Path, action: Action) -> Result<(Vec<String>, i32)> {
         audit::append(&mut file, &line)
     })?;
     if let Some(a) = args {
-        let child = runner::spawn(&state, &a)?;
+        state.secrets.retain(|k, _| !broker::reserved(k));
+        let child = runner::spawn(&state, &a, None)?;
+        drop(_session_lock);
         drop(state);
         drop(v);
         drop(lock);
         return Ok((vec![], runner::wait(child)?));
     }
     Ok((vec![], 0))
+}
+
+pub fn no_core() -> Result<()> {
+    let lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    ensure!(
+        unsafe { libc::setrlimit(libc::RLIMIT_CORE, &lim) } == 0,
+        "cannot disable core dumps"
+    );
+    Ok(())
 }

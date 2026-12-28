@@ -105,12 +105,12 @@ fn digest(header: &[u8], ciphertext: &[u8], tag: &[u8]) -> blake3::Hash {
         .finalize()
 }
 type Header = [u8; HEADER];
-pub struct VaultRootKey(Locked);
+pub struct VaultRootKey(pub(crate) Locked);
 struct KeyEncryptionKey(Locked);
 pub struct Vault {
     header: Header,
     file_digest: Option<blake3::Hash>,
-    root: Option<VaultRootKey>,
+    pub(crate) root: Option<VaultRootKey>,
     pub keys: Locked,
     pub plain: Locked,
     pub quorum: Option<Quorum>,
@@ -196,8 +196,53 @@ impl Vault {
         })
     }
     pub fn open(path: &Path, provided: Option<&[u8]>, migrate: bool) -> Result<Self> {
+        Self::unlock(path, provided, migrate, None)
+    }
+    pub fn prompt_credentials(path: &Path) -> Result<(Locked, usize)> {
         let mut file = crate::storage::open(path, OpenOptions::new().read(true))?;
+        let mut header = [0; HEADER];
+        file.read_exact(&mut header)?;
+        ensure!(&header[..4] == b"SBL2", "SBL2 required");
+        let Some(q) = policy(&header)? else {
+            return crate::input("Master passphrase");
+        };
+        let mut buf = Locked::new(q.k as usize * 76)?;
+        let mut seen = Vec::new();
+        let mut row = Locked::new(32)?;
+        for line in buf.chunks_exact_mut(76) {
+            let (value, n) = crate::input(&format!("Share {} of {}", seen.len() + 1, q.k))?;
+            seen.push(share::decode(
+                &value[..n],
+                &header[4..12],
+                q,
+                &seen,
+                &mut row,
+            )?);
+            line.copy_from_slice(&value[..n]);
+        }
+        let len = buf.len();
+        Ok((buf, len))
+    }
+    pub fn slot(&self) -> &[u8] {
+        &self.header[..SLOT]
+    }
+    pub fn unlock(
+        path: &Path,
+        provided: Option<&[u8]>,
+        migrate: bool,
+        cached: Option<(&[u8], &[u8])>,
+    ) -> Result<Self> {
+        let file = crate::storage::open(path, OpenOptions::new().read(true))?;
         let len = usize::try_from(file.metadata()?.len())?;
+        Self::read_from(file, len, provided, migrate, cached)
+    }
+    pub(crate) fn read_from(
+        mut file: impl Read,
+        len: usize,
+        provided: Option<&[u8]>,
+        migrate: bool,
+        cached: Option<(&[u8], &[u8])>,
+    ) -> Result<Self> {
         let mut header = [0; HEADER];
         file.read_exact(&mut header[..4])?;
         let legacy = &header[..4] == b"SBL1";
@@ -217,8 +262,13 @@ impl Vault {
             policy(&header)?
         };
         let mut indices = vec![];
-        let (root, keys) = if let Some(q) = quorum {
-            let (key, xs) = share::collect(&header[4..12], q)?;
+        let (root, keys) = if let Some((slot, key)) = cached {
+            ensure!(!legacy && slot == &header[..SLOT], "vault slot changed");
+            let mut locked = Locked::new(32)?;
+            locked.copy_from_slice(key);
+            (Some(VaultRootKey(locked)), subkeys(key)?)
+        } else if let Some(q) = quorum {
+            let (key, xs) = share::collect(&header[4..12], q, provided)?;
             indices = xs;
             let r = unwrap_root(&header, &KeyEncryptionKey(key))?;
             let keys = subkeys(&r.0)?;

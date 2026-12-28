@@ -1,3 +1,3 @@
 [workspace]
-members=["crates/sable-core","crates/sable-py"]
+members=["crates/sable-core","crates/sable-py","crates/sabled"]
 resolver="2"

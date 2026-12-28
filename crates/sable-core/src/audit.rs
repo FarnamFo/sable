@@ -27,6 +27,8 @@ struct Event {
     shares: Option<u8>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     unsealed_by: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    daemon: Option<crate::broker::Trace>,
 }
 #[derive(Serialize, Deserialize)]
 struct Entry {
@@ -40,7 +42,12 @@ fn sign(key: &[u8], e: &Event) -> Result<blake3::Hash> {
     Ok(h.finalize())
 }
 const MAX_LINE: u64 = 64 * 1024;
-pub fn verify_chain(file: &mut File, key: &[u8], s: &State) -> Result<()> {
+pub fn verify_chain(
+    file: &mut File,
+    key: &[u8],
+    s: &State,
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut pending = std::collections::BTreeSet::new();
     let mut retired = s.retired.iter().peekable();
     let mut prev = String::new();
     let mut count = 0;
@@ -88,12 +95,23 @@ pub fn verify_chain(file: &mut File, key: &[u8], s: &State) -> Result<()> {
                 && serde_json::to_string(&entry)? + "\n" == line,
             "invalid audit line {n}"
         );
+        if let Some(id) = entry.payload.daemon.and_then(|t| t.lease_id) {
+            match entry.payload.action.as_str() {
+                "LEASE_MINT" => {
+                    pending.insert(id);
+                }
+                "LEASE_REVOKE" => {
+                    pending.remove(&id);
+                }
+                _ => {}
+            }
+        }
         prev = entry.entry_hmac;
         count = n;
     }
     ensure!(count == s.count, "missing audit line {}", count + 1);
     ensure!(prev == s.tip, "audit tip mismatch at line {count}");
-    Ok(())
+    Ok(pending)
 }
 pub fn prepare(
     key: &[u8],
@@ -103,6 +121,7 @@ pub fn prepare(
     keys: Vec<String>,
     policy: Option<crate::Quorum>,
     indices: &[u8],
+    daemon: Option<crate::broker::Trace>,
 ) -> Result<String> {
     let payload = Event {
         timestamp: now(),
@@ -114,6 +133,7 @@ pub fn prepare(
         threshold: policy.map(|q| q.k),
         shares: policy.map(|q| q.n),
         unsealed_by: indices.to_vec(),
+        daemon,
     };
     s.tip = sign(key, &payload)?.to_hex().to_string();
     s.count += 1;
