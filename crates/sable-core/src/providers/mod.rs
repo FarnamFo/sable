@@ -74,7 +74,7 @@ pub fn resolve(state: &State, role: &str) -> Result<(Box<dyn LeaseProvider>, Str
     );
     let mut cfg = Config { url, template };
     let db = cfg.url.path().trim_start_matches('/').to_owned();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     if kind == "pg" {
         ensure!(
             matches!(cfg.url.scheme(), "postgres" | "postgresql")

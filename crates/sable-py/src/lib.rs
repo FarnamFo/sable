@@ -101,6 +101,8 @@ fn check_policy(
 }
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<AgentKey>()?;
+    m.add_function(wrap_pyfunction!(identity, m)?)?;
     m.add_function(wrap_pyfunction!(daemon, m)?)?;
     m.add_function(wrap_pyfunction!(leased_run, m)?)?;
     m.add_function(wrap_pyfunction!(check_policy, m)?)?;
@@ -137,4 +139,42 @@ fn leased_run(
     py.detach(move || sable_core::rpc::try_run(&root, &args, Some(&role), ttl))
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
         .ok_or_else(|| PyRuntimeError::new_err("daemon required"))
+}
+
+#[pyfunction]
+fn identity(
+    py: Python,
+    root: PathBuf,
+    op: String,
+    arg: String,
+    ttl: u64,
+) -> PyResult<(String, Vec<u8>)> {
+    py.detach(move || sable_core::rpc::identity(&root, &op, &arg, ttl))
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+#[pyclass]
+struct AgentKey(Option<sable_core::AgentKey>);
+#[pymethods]
+impl AgentKey {
+    #[new]
+    fn new() -> PyResult<Self> {
+        sable_core::AgentKey::generate()
+            .map(|v| Self(Some(v)))
+            .map_err(|_| PyRuntimeError::new_err("key generation failed"))
+    }
+    fn public(&self) -> PyResult<String> {
+        Ok(self
+            .0
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("key consumed"))?
+            .public()
+            .into())
+    }
+    fn install(&mut self, cert: &str) -> PyResult<()> {
+        self.0
+            .take()
+            .ok_or_else(|| PyRuntimeError::new_err("key consumed"))?
+            .install(cert)
+            .map_err(|_| PyRuntimeError::new_err("agent installation failed"))
+    }
 }

@@ -1,0 +1,39 @@
+# Copy to the selected profile's sable-policy.toml. Replace the example UID.
+[[rule]]
+id = "worker-enrollment"
+effect = "allow"
+principal = "uid:1000"
+actions = ["sign:x509:spiffe://prod.internal/payments/worker"]
+max_ttl = "30m"
+
+[[rule]]
+id = "payments-service-runtime"
+effect = "allow"
+principal = "spiffe://prod.internal/payments/*"
+actions = ["read:secrets/payments/*", "lease:postgres:app_rw"]
+max_ttl = "30m"
+
+[oidc]
+provider = "github"
+issuer = "https://token.actions.githubusercontent.com"
+jwks_uri = "https://token.actions.githubusercontent.com/.well-known/jwks"
+audience = "sable"
+
+[[rule]]
+id = "ci-prod-migration"
+effect = "allow"
+principal = "oidc:github:repo=org/payments:env=production:ref=refs/heads/main"
+actions = ["lease:postgres:migrator"]
+max_ttl = "10m"
+
+[[rule]]
+id = "ci-prod-deploy"
+effect = "allow"
+principal = "oidc:github:repo=org/payments:env=production:ref=refs/heads/main"
+actions = ["sign:ssh:deploy"]
+force_command = "/usr/local/bin/deploy-payments"
+max_ttl = "10m"
+# Optionally pin one execution. All three claims are required even without pins.
+# run_id = "42"
+# run_attempt = "1"
+# check_run_id = "99"

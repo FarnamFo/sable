@@ -6,7 +6,7 @@ from pathlib import Path
 import typer
 from rich.console import Console
 
-from . import _core
+from . import _core, identity
 from .config import policy_for, policy_stamp, resolve
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False)
@@ -281,3 +281,12 @@ def revoke(ctx: typer.Context, lease_id: str):
     if not re.fullmatch("[0-9a-f]{32}", lease_id):
         raise typer.BadParameter("invalid lease ID")
     typer.echo(call(_core.daemon, ctx.obj, "revoke", lease_id, 0)[0])
+
+
+for group, name in (
+    (identity.pki, "pki"),
+    (identity.policy, "policy"),
+    (identity.ssh, "ssh"),
+    (identity.auth, "auth"),
+):
+    app.add_typer(group, name=name)

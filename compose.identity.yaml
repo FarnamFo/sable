@@ -1,0 +1,21 @@
+x-test: &test
+  image: sable-identity-test:local
+  build: tests/identity
+  tmpfs: [/identity]
+  ulimits:
+    core: 0
+services:
+  sshd:
+    <<: *test
+    command: ["sh","-c","ssh-keygen -q -t ed25519 -N '' -f /identity/host && exec /usr/sbin/sshd -De -f /dev/null -h /identity/host -o TrustedUserCAKeys=/identity/ssh_ca.pub -o AuthorizedKeysFile=none -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o PermitRootLogin=no -o AllowUsers=deploy"]
+    ports: ["127.0.0.1::22"]
+  issuer:
+    <<: *test
+    command: ["python","/service.py","issuer"]
+    ports: ["127.0.0.1::8000"]
+  api:
+    <<: *test
+    command: ["python","/service.py","server"]
+  worker:
+    <<: *test
+    command: ["sleep","infinity"]

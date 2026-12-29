@@ -88,8 +88,20 @@ impl Frame {
         Ok(self.1 == other.1 && self.0[..self.1] == other.0[..other.1])
     }
     pub fn activity(&self) -> bool {
-        self.decode::<Request>()
-            .is_ok_and(|r| matches!(r.op, "unseal" | "run" | "dsn" | "acquire" | "renew"))
+        self.decode::<Request>().is_ok_and(|r| {
+            matches!(
+                r.op,
+                "unseal"
+                    | "run"
+                    | "dsn"
+                    | "acquire"
+                    | "renew"
+                    | "work"
+                    | "initialize"
+                    | "apply"
+                    | "rotate"
+            )
+        })
     }
     pub(crate) fn encode(value: &impl Serialize, cap: usize) -> Result<Self> {
         let mut buf = Locked::new(cap)?;
@@ -120,7 +132,7 @@ impl Frame {
         s.read_exact(&mut b).await?;
         Ok(Self(b, n))
     }
-    pub async fn send(&self, s: &mut UnixStream) -> Result<()> {
+    pub async fn send(&self, s: &mut (impl tokio::io::AsyncWrite + Unpin)) -> Result<()> {
         s.write_u32(self.1 as u32).await?;
         s.write_all(&self.0[..self.1]).await?;
         Ok(())
@@ -150,7 +162,7 @@ fn exchange(root: &Path, op: &str, arg: &str, ttl: u64, command: &str) -> Result
             verify()?;
             let frame = {
                 let input;
-                let credentials = if op == "unseal" {
+                let credentials = if matches!(op, "unseal" | "apply" | "initialize" | "rotate") {
                     let _lock = crate::SESSION
                         .try_lock()
                         .map_err(|_| anyhow::anyhow!("busy"))?;
@@ -259,4 +271,17 @@ pub fn try_run(root: &Path, args: &[String], lease: Option<&str>, ttl: u64) -> R
             Err(e)
         }
     }
+}
+
+pub fn identity(root: &Path, op: &str, arg: &str, ttl: u64) -> Result<(String, Vec<u8>)> {
+    ensure!(
+        matches!(
+            op,
+            "work" | "initialize" | "rotate" | "bundle" | "eval" | "apply"
+        ),
+        "identity op"
+    );
+    let f = exchange(root, op, arg, ttl, "")?;
+    let reply: Reply = f.decode()?;
+    Ok((reply.status, reply.password.to_vec()))
 }

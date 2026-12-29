@@ -47,6 +47,8 @@ pub struct Trace {
     peer_pid: i32,
     pub(crate) lease_id: Option<String>,
     role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decision: Option<DecisionLog>,
 }
 pub fn reserved(k: &str) -> bool {
     k.starts_with("SABLE_")
@@ -72,6 +74,9 @@ pub struct Broker {
     leases: Vec<Lease>,
     vault_stamp: Option<storage::Stamp>,
     journal_stamp: Option<storage::Stamp>,
+    cache: crate::oidc::Cache,
+    sessions: std::collections::BTreeMap<String, (crate::policy::Principal, u64)>,
+    epoch: u64,
 }
 impl Broker {
     fn vault(&self) -> Result<Vault> {
@@ -162,6 +167,26 @@ impl Broker {
         l: Option<&Lease>,
         command: &str,
     ) -> Result<()> {
+        self.commit(
+            v,
+            State::decode(&v.plain, false)?,
+            action,
+            pid,
+            l,
+            command,
+            None,
+        )
+    }
+    fn commit(
+        &mut self,
+        v: &Vault,
+        mut s: State,
+        action: &str,
+        pid: i32,
+        l: Option<&Lease>,
+        command: &str,
+        decision: Option<DecisionLog>,
+    ) -> Result<()> {
         let lock = storage::open(
             &self.dir.join(".sable.lock"),
             OpenOptions::new().write(true).create(true),
@@ -171,7 +196,7 @@ impl Broker {
             storage::Stamp::read(&self.dir.join(".sable.vault"))? == self.vault_stamp,
             "vault changed during transaction"
         );
-        let mut s = State::decode(&v.plain, false)?;
+
         let mut file = storage::open(
             &self.dir.join(".sable.audit.jsonl"),
             OpenOptions::new().read(true).append(true),
@@ -187,6 +212,7 @@ impl Broker {
             peer_pid: pid,
             lease_id: l.map(|r| r.id.clone()),
             role: l.map(|r| r.role.clone()),
+            decision,
         };
         let keys = if command.is_empty() {
             vec![]
@@ -312,12 +338,12 @@ impl Broker {
         self.cleanup(None, |l| {
             all || l.expires_at <= now()
                 || l.deadline.is_none_or(|d| d <= Instant::now())
-                || l.holder.as_ref().is_none_or(|p| !p.alive())
+                || l.holder.as_ref().is_some_and(|p| !p.alive())
         })
         .await
     }
-    async fn issue(&mut self, r: &Request<'_>, peer: &Peer) -> Result<Frame> {
-        let pid = peer.pid;
+    async fn issue(&mut self, r: &Request<'_>, peer: Option<&Peer>) -> Result<Frame> {
+        let pid = peer.map_or(0, |p| p.pid);
         ensure!(
             self.leases.len() < 64 && (1..=86400).contains(&r.ttl),
             "invalid ttl or capacity"
@@ -346,7 +372,7 @@ impl Broker {
             role: r.arg.into(),
             target_db,
             holder_pid: pid,
-            holder: Some(peer.clone()),
+            holder: peer.cloned(),
             issued_at,
             expires_at: issued_at + 1000 * r.ttl,
             deadline: Some(Instant::now() + Duration::from_secs(r.ttl)),
@@ -361,11 +387,11 @@ impl Broker {
         }
         let creds = timeout(IO, p.mint(&l)).await??;
         ensure!(
-            peer.alive() && l.expires_at > now(),
+            peer.is_none_or(Peer::alive) && l.expires_at > now(),
             "expired while issuing"
         );
         self.log(&v, "LEASE_MINT", pid, Some(&l), r.command)?;
-        if r.op == "dsn" {
+        if matches!(r.op, "dsn" | "scoped") || peer.is_none() {
             s.secrets.clear()
         } else {
             s.secrets.retain(|k, _| !reserved(k));
@@ -389,7 +415,7 @@ impl Broker {
             password: creds.password.as_bytes(),
         })?;
         ensure!(
-            peer.alive()
+            peer.is_none_or(Peer::alive)
                 && l.expires_at > now()
                 && l.deadline.is_some_and(|d| d > Instant::now())
                 && storage::Stamp::read(&self.journal())? == self.journal_stamp,
@@ -401,16 +427,17 @@ impl Broker {
     pub async fn dispatch(current: &mut Option<Self>, peer: &Peer, f: &Frame) -> Result<Frame> {
         ensure!(peer.alive(), "peer exited");
         let pid = peer.pid;
-        let r: Request = f.decode()?;
+        let mut r: Request = f.decode()?;
         ensure!(f.canonical(&r)?, "noncanonical RPC");
         ensure!(
             r.command.len() <= 1024
                 && !crate::share::looks_like_share(r.command.as_bytes())
-                && r.arg.len() <= 128,
+                && r.arg.len() <= 2048,
             "invalid request"
         );
         ensure!(
-            r.op == "unseal" || r.credentials.is_empty(),
+            matches!(r.op, "unseal" | "apply" | "initialize" | "rotate")
+                || r.credentials.is_empty(),
             "unexpected credentials"
         );
         if r.op == "status" {
@@ -456,10 +483,18 @@ impl Broker {
                 leases: vec![],
                 vault_stamp,
                 journal_stamp,
+                cache: Default::default(),
+                sessions: Default::default(),
+                epoch: rand::random(),
             };
             b.root
                 .copy_from_slice(&v.root.as_ref().context("missing root")?.0);
             b.load()?;
+            if let Err(e) = b.policy(&v) {
+                drop(v);
+                let _ = b.seal().await;
+                return Err(e);
+            }
             if let Err(error) = b.log(&v, "UNSEAL", pid, None, "") {
                 // A damaged audit log must not prevent provider cleanup of
                 // records already authenticated by the independent journal.
@@ -481,6 +516,29 @@ impl Broker {
                 "journal changed"
             );
         }
+        if matches!(
+            r.op,
+            "apply" | "initialize" | "rotate" | "bundle" | "eval" | "work"
+        ) {
+            return b.local(&r, peer).await;
+        }
+        if matches!(r.op, "run" | "acquire" | "dsn" | "renew") {
+            let v = b.vault()?;
+            if b.policy(&v)?.is_some() {
+                if r.op == "renew" {
+                    let role = b
+                        .leases
+                        .iter()
+                        .find(|l| l.id == r.arg && l.holder_pid == pid)
+                        .context("lease")?
+                        .role
+                        .clone();
+                    r.ttl = b.authorize_renew(&v, pid, &role, r.ttl)?;
+                } else {
+                    return b.local_legacy(&r, peer).await;
+                }
+            }
+        }
         match r.op {
             "list" => Frame::reply(Reply {
                 status: serde_json::to_string(&b.leases)?,
@@ -497,7 +555,7 @@ impl Broker {
                     ..Default::default()
                 })
             }
-            "acquire" | "dsn" => b.issue(&r, peer).await,
+            "acquire" | "dsn" => b.issue(&r, Some(peer)).await,
             "revoke" => {
                 ensure!(
                     r.arg.len() == 32 && r.arg.bytes().all(|c| c.is_ascii_hexdigit()),
@@ -550,3 +608,6 @@ impl Broker {
         }
     }
 }
+
+mod identity;
+use identity::DecisionLog;

@@ -1,4 +1,4 @@
-name: Daemon and live leases
+name: Daemon, leases and workload identity
 on: [push, pull_request]
 permissions:
   contents: read
@@ -22,7 +22,7 @@ jobs:
             -v "$PWD/target/release/sabled:/sabled:ro" \
             -v "$PWD/tests/adversarial/linux_peer.py:/test.py:ro" \
             python:3.12-slim-trixie python /test.py /sabled
-      - name: Test against disposable PostgreSQL and Redis
+      - name: Exercise leases, OIDC, SSH and mTLS
         run: |
           python -m venv .venv
           source .venv/bin/activate
@@ -31,6 +31,10 @@ jobs:
           docker compose up -d --wait
           export PG_TEST_PORT=$(docker compose port pg 5432 | cut -d: -f2)
           export REDIS_TEST_PORT=$(docker compose port redis 6379 | cut -d: -f2)
-          SABLE_LIVE_TESTS=1 pytest -q
+          docker compose -p sable-id -f compose.identity.yaml build issuer
+          docker compose -p sable-id -f compose.identity.yaml up -d --no-build
+          SABLE_ID_TESTS=1 SABLE_LIVE_TESTS=1 pytest -q
       - if: always()
-        run: docker compose down -v
+        run: |
+          docker compose -p sable-id -f compose.identity.yaml down -v
+          docker compose down -v

@@ -25,6 +25,89 @@ Use a strong, unique passphrase. The first prompt sets it without confirmation. 
 
 The default vault lives in the current directory. Use `sable -p dev init` and `sable -p dev set TOKEN` for an independent vault under `.sable/dev/`. Set `default_profile = "dev"` in an optional `sable.toml` to select it automatically. An explicit profile wins. Use private, trusted directories and back up the vault and log together while idle. The working directory, profile directories and config must be owned by the effective user and deny group and other writes. Sable rejects linked profiles and requires single-link, owner-only regular files for the vault, lock and audit log (normally mode 0600). Config files and individual audit records are limited to 64 KiB. Review changes to the config before running a command, since the default profile determines which credentials the child receives.
 
+## Workload identity and signed access rules
+
+The network listener is **off by default**. Start with a disposable SBL2 profile. Build both the extension and the daemon. Use the same working directory and runtime directory for all local commands.
+
+```sh
+cargo build --locked --release -p sabled
+maturin develop --locked --release
+sable init
+sable set payments__TOKEN
+target/release/sabled start --listen 127.0.0.1:9443 --seal-after 15m
+sable unseal
+sable pki init --trust-domain prod.internal
+```
+
+The last command asks for the passphrase or quorum again and publishes only public material to `ca.pem` and `ssh_ca.pub`. Once PKI or signed policy is configured, ordinary secret access requires the daemon and a matching rule. Existing profiles without either feature retain v3 behavior.
+
+Create `sable-policy.toml` in the selected profile. Replace 1000 with the output of `id -u`. Keep the signed file separate from the inventory policy in `sable.toml`.
+
+```toml
+[[rule]]
+id = "local-worker"
+effect = "allow"
+principal = "uid:1000"
+actions = ["sign:x509:spiffe://prod.internal/payments/worker"]
+max_ttl = "30m"
+
+[[rule]]
+id = "worker-read"
+effect = "allow"
+principal = "spiffe://prod.internal/payments/worker"
+actions = ["read:secrets/payments/TOKEN"]
+max_ttl = "10m"
+```
+
+```sh
+sable policy apply sable-policy.toml
+sable policy eval --principal spiffe://prod.internal/payments/worker \
+  --action read:secrets/payments/TOKEN --ttl 30m
+sable pki issue-svid spiffe://prod.internal/payments/worker --ttl 30m
+```
+
+Apply reauthenticates locally. Review edits first, apply while unsealed and keep a backup of the last applied bytes. A changed file blocks authorization and the next unseal until the original is restored. Use `sable -p NAME policy apply .sable/NAME/sable-policy.toml` for a named profile. Evaluation records a simulation and cannot grant access. Rules default to deny. A trailing `/*` matches descendants only. Deny overrides allow. Double underscores in names become slashes in read actions. A leased run under signed policy receives only the requested database credential from the vault.
+
+Without a command, issue-svid prints just the public certificate. Append `-- COMMAND` to receive SABLE_CERT and SABLE_KEY file descriptors through memory-backed paths. Linux uses memfd and macOS uses single-read pipes. Python callers can load and refresh a leaf without plaintext files.
+
+```python
+import os
+from sable.mtls import remote, ssl_context
+
+ctx = ssl_context(spiffe_id="spiffe://prod.internal/payments/worker")
+os.environ.update(SABLE_ADDR="127.0.0.1:9443", SABLE_SERVER_NAME="prod.internal", SABLE_CA="ca.pem")
+result = remote({"action": "read:secrets/payments/TOKEN", "ttl": 30}, context=ctx)
+token = result["password"]  # bytes, never log
+```
+
+Use a trusted path to distribute the public bundle. The server DNS name is the trust domain. An application accepting SPIFFE peers must also authorize their URI SANs. Refresh occurs at 60% of the effective lifetime. Refresh failures never extend certificate validity. Python and library scratch buffers may contain transient copies of credentials and cannot guarantee complete zeroization.
+
+### CI, SSH and rotation
+
+See [the example workload policy](sable-policy.example.toml) for exact job claims, provider configuration, database leases and a forced SSH command. Configure only the grants you need. Use GitHub's `id-token: write` permission and set SABLE_ADDR, SABLE_SERVER_NAME and SABLE_CA in the job. The request credential retrieves a signed token from GitHub. For a pre-issued JWT use its environment variable directly.
+
+```sh
+sable auth exchange-oidc --token-env ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+  --audience sable -- sable ssh sign --principal deploy --ttl 5m
+```
+
+The trusted child gets SABLE_SESSION for at most five minutes. Without a child, exchange prints only expiry metadata. The session is a temporary bearer credential. No job token belongs in an argument or log. Use an isolated ssh-agent with SSH_AUTH_SOCK set and install the public SSH CA on the server via TrustedUserCAKeys. The signing command loads the certificate in the agent and prints the public certificate. For experimental composite CA signatures, supply `--alg mldsa44-ed25519` at both initialization and signing. Verify target support first.
+
+For X.509 rotation, run `sable pki rotate stage`, distribute the dual-root bundle, then run `sable pki rotate promote`. Wait for all old leaves to expire before `sable pki rotate retire`. Republish with `sable pki bundle`. Recreate long-lived Python contexts when withdrawing trust. Rotating the vault root separately rewraps the existing CA keys.
+
+Read [workload bootstrap and federation](docs/adr/007-workload-identity-and-secret-zero.md) and [authority lifecycle and policy enforcement](docs/adr/008-ephemeral-pki-and-signed-abac-policy.md) before enabling remote access. Use a restricted network. This is experimental software without an independent assessment.
+
+### Identity integration tests
+
+Run with Docker, OpenSSH client tools and the local release build. The Compose harness uses disposable keys, random loopback ports and two services on a private network. Set SABLE_LIVE_TESTS and the two database ports as described below to also exercise remote lease expiry.
+
+```sh
+docker compose -p sable-id -f compose.identity.yaml build issuer
+docker compose -p sable-id -f compose.identity.yaml up -d --no-build
+SABLE_ID_TESTS=1 pytest -q tests/adversarial/test_identity.py
+docker compose -p sable-id -f compose.identity.yaml down -v
+```
+
 ## Check required keys in CI
 
 `sable check` checks **key presence** without prompting, unsealing the vault, decrypting values or writing files. Start with [sable.example.toml](sable.example.toml) and the [editor schema](docs/sable.schema.json). Commit your policy as `sable.toml`. Use names only.
@@ -155,7 +238,7 @@ Back up the matching vault and audit log together while idle. Run `sable migrate
 | Metadata and audit edits | The authenticated header protects format and KDF choices. Each audit entry links to its predecessor. The encrypted vault anchors the count and tip. Rolling both files back together, or forging records with the passphrase, is outside this model. |
 | Compromised execution | Trust the host, Python runtime, installed packages, environment, vault directory and child. Root, debuggers, malicious children and hostile same-user processes are out of scope. |
 
-The CLI keeps vault values out of Python objects. The opt-in async lease API returns a temporary DSN to Python. A Python **child** can read them into its own heap. PyO3 shares an address space with the broker interpreter. This design cannot guarantee zero plaintext on physical disk across swap, OS diagnostics or child behavior.
+The local run path keeps vault values out of Python objects. The opt-in Python lease, workload and federation APIs handle temporary DSNs, requested secrets, short-lived leaf keys or tokens. A Python **child** can read them into its own heap. PyO3 shares an address space with the broker interpreter. This design cannot guarantee zero plaintext on physical disk across swap, OS diagnostics or child behavior.
 
 ## Storage and audit
 

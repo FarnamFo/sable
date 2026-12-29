@@ -2,7 +2,12 @@ mod audit;
 pub mod broker;
 mod crypto;
 mod inventory;
+pub mod network;
+mod oidc;
 pub mod peer;
+mod pki;
+pub use pki::ssh::AgentKey;
+pub mod policy;
 pub mod providers;
 pub mod rpc;
 pub use inventory::check;
@@ -223,6 +228,23 @@ pub fn execute(root: &Path, action: Action) -> Result<(Vec<String>, i32)> {
     };
     drop(pass);
     let writer = replacement.as_ref().unwrap_or(&v);
+    if matches!(action, Action::RotateRoot(_)) {
+        let old = &v.root.as_ref().unwrap().0;
+        let new = &writer.root.as_ref().unwrap().0;
+        if let Some(ca) = &mut state.pki {
+            ca.rewrap(old, new)?;
+        }
+        if let Some(tag) = &state.policy_mac {
+            let (_, _, before) = policy::load(root, old, Some(tag))?;
+            let (_, new_tag, after) = policy::load(root, new, None)?;
+            ensure!(before == after, "policy changed");
+            state.policy_mac = Some(new_tag);
+        }
+    }
+    ensure!(
+        !matches!(action, Action::Run(_)) || (state.policy_mac.is_none() && state.pki.is_none()),
+        "signed policy requires sabled"
+    );
     let names = || state.secrets.keys().cloned().collect::<Vec<_>>();
     let value;
     let mut args = None;

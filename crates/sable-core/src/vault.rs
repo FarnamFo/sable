@@ -31,6 +31,12 @@ pub struct State<'a> {
     pub retired: Vec<Legacy<'a>>,
     #[serde(borrow)]
     pub secrets: BTreeMap<String, Secret<'a>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pki: Option<crate::pki::Pki>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_mac: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replay: Vec<crate::oidc::Replay>,
     pub tip: String,
     pub count: u64,
 }

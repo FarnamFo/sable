@@ -25,12 +25,14 @@ fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     ensure!(
         args.next().as_deref() == Some("start"),
-        "usage: sabled start [--seal-after 15m] [--foreground]"
+        "usage: sabled start [--listen IP:PORT] [--seal-after 15m] [--foreground]"
     );
+    let mut listen: Option<std::net::SocketAddr> = None;
     let mut foreground = false;
     let mut seconds = 900;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--listen" => listen = Some(args.next().context("missing listen address")?.parse()?),
             "--foreground" => foreground = true,
             "--seal-after" => {
                 let v = args.next().context("missing duration")?;
@@ -101,9 +103,18 @@ fn main() -> Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?
-        .block_on(serve(Duration::from_secs(seconds)))
+        .block_on(serve(Duration::from_secs(seconds), listen))
 }
-async fn serve(idle: Duration) -> Result<()> {
+async fn serve(idle: Duration, listen: Option<std::net::SocketAddr>) -> Result<()> {
+    sable_core::network::provider()?;
+    let tcp = match listen {
+        Some(addr) => Some(tokio::net::TcpListener::bind(addr).await?),
+        None => None,
+    };
+    let mut endpoint: Option<sable_core::network::Endpoint> = None;
+    let network_limit = Arc::new(Semaphore::new(16));
+    let (remote_tx, mut remote_rx) =
+        mpsc::channel::<(sable_core::network::Remote, oneshot::Sender<Frame>)>(16);
     let path = rpc::socket(true)?;
     let lock = OpenOptions::new()
         .write(true)
@@ -128,6 +139,9 @@ async fn serve(idle: Duration) -> Result<()> {
     let (tx, mut rx) = mpsc::channel::<(sable_core::peer::Peer, Frame, oneshot::Sender<Frame>)>(16);
     let mut fatal = None;
     loop {
+        if !matches!((&session,&endpoint),(Some(b),Some(tls)) if tls.valid(b.epoch())) {
+            endpoint = None;
+        }
         tokio::select! {
             biased;
             _ = term.recv() => break,
@@ -169,6 +183,24 @@ async fn serve(idle: Duration) -> Result<()> {
                         if let Ok(reply)=recv.await{let _=timeout(Duration::from_secs(2),reply.send(&mut stream)).await;}
                     }
                 });
+            }
+            Some((remote,reply))=remote_rx.recv()=>{
+                if reply.is_closed(){continue}
+                if let Some(b)=session.as_mut(){
+                    match b.remote(remote).await{
+                        Ok(f)=>{deadline=Instant::now()+idle;let _=reply.send(f);}
+                        Err(_)=>{if let Ok(f)=Frame::status("denied"){let _=reply.send(f);}}
+                    }
+                }
+            }
+            event=async{tcp.as_ref().unwrap().accept().await},if tcp.is_some()=>{
+                let Ok((socket,_))=event else{continue};
+                let Ok(permit)=network_limit.clone().try_acquire_owned() else{continue};
+                if endpoint.is_none(){endpoint=session.as_mut().and_then(|b|b.tls().ok());}
+                if let Some(tls)=endpoint.clone(){
+                    let channel=remote_tx.clone();
+                    tokio::spawn(async move{let _permit=permit;let _=tls.handle(socket,channel).await;});
+                }
             }
         }
     }
