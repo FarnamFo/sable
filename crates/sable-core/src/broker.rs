@@ -386,6 +386,7 @@ impl Broker {
             return Err(error);
         }
         let creds = timeout(IO, p.mint(&l)).await??;
+        self.policy(&v)?;
         ensure!(
             peer.is_none_or(Peer::alive) && l.expires_at > now(),
             "expired while issuing"

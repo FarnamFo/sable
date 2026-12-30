@@ -57,6 +57,24 @@ def issuer():
                     "run_attempt": "1",
                     "check_run_id": "99",
                 }
+                if alg == "issuer":
+                    claims["iss"] = "https://other.invalid"
+                if alg == "missing":
+                    del claims["jti"]
+                if alg == "type":
+                    claims["run_id"] = 42
+                if alg.startswith("gitlab"):
+                    claims.update(
+                        project_path="org/payments",
+                        pipeline_id="42",
+                        job_id="99",
+                        ref_path=claims["ref"],
+                    )
+                    if alg != "gitlab-old":
+                        claims["job_project_path"] = (
+                            "other/project" if alg == "gitlab-cross" else "org/payments"
+                        )
+                extra = {"crit": ["unsupported"]} if alg == "critical" else {}
                 if alg == "branch":
                     claims["ref"] = "refs/heads/feature"
                 if alg == "aud":
@@ -72,7 +90,7 @@ def issuer():
                 else:
                     alg = "ES256" if alg == "ES256" else "RS256"
                     result = jwt.encode(
-                        claims, keys[alg], algorithm=alg, headers={"kid": alg}
+                        claims, keys[alg], algorithm=alg, headers={"kid": alg, **extra}
                     )
             self.send_response(200)
             self.send_header("Cache-Control", "max-age=60")

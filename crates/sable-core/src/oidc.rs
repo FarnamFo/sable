@@ -5,13 +5,13 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use jsonwebtoken::{
     decode, decode_header,
-    jwk::{JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse},
+    jwk::{AlgorithmParameters, EllipticCurve, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse},
     Algorithm, DecodingKey, Validation,
 };
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 #[derive(Default)]
-pub struct Cache(Option<(String, Instant, JwkSet)>);
+pub struct Cache(Option<(String, Instant, JwkSet, Option<String>)>);
 #[derive(Deserialize)]
 struct Claims {
     iss: String,
@@ -29,6 +29,7 @@ struct Claims {
     run_attempt: Option<String>,
     check_run_id: Option<String>,
     project_path: Option<String>,
+    job_project_path: Option<String>,
     pipeline_id: Option<String>,
     job_id: Option<String>,
     ref_path: Option<String>,
@@ -39,12 +40,10 @@ pub struct Replay {
     pub exp: u64,
 }
 impl Cache {
-    async fn keys(&mut self, uri: &str) -> Result<&JwkSet> {
-        if self
-            .0
-            .as_ref()
-            .is_none_or(|(u, expires, _)| u != uri || *expires <= Instant::now())
-        {
+    async fn keys(&mut self, uri: &str, pin: &Option<String>) -> Result<&JwkSet> {
+        if self.0.as_ref().is_none_or(|(u, expires, _, cached)| {
+            cached != pin || u != uri || *expires <= Instant::now()
+        }) {
             let client = reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -80,14 +79,35 @@ impl Cache {
                 ensure!(body.len() + c.len() <= 262144, "oversized JWKS");
                 body.extend(c);
             }
+            if let Some(expected) = pin {
+                use sha2::{Digest, Sha256};
+                ensure!(
+                    hex::encode(Sha256::digest(&body)).eq_ignore_ascii_case(expected),
+                    "JWKS pin mismatch"
+                );
+            }
             let set: JwkSet = serde_json::from_slice(&body)?;
-            self.0 = Some((uri.into(), Instant::now() + Duration::from_secs(ttl), set));
+            self.0 = Some((
+                uri.into(),
+                Instant::now() + Duration::from_secs(ttl),
+                set,
+                pin.clone(),
+            ));
         }
         Ok(&self.0.as_ref().unwrap().2)
     }
     pub async fn verify(&mut self, i: &Issuer, jwt: &str) -> Result<(Principal, Replay)> {
         ensure!(jwt.len() <= 16384, "oversized JWT");
         let h = decode_header(jwt)?;
+        ensure!(
+            h.crit.is_none()
+                && h.jku.is_none()
+                && h.jwk.is_none()
+                && h.x5u.is_none()
+                && h.enc.is_none()
+                && h.zip.is_none(),
+            "unsupported JOSE header"
+        );
         let kid = h.kid.context("missing kid")?;
         ensure!(
             !kid.is_empty()
@@ -95,7 +115,7 @@ impl Cache {
                 && matches!(h.alg, Algorithm::RS256 | Algorithm::ES256),
             "unsupported JWT"
         );
-        let keys = self.keys(&i.jwks_uri).await?;
+        let keys = self.keys(&i.jwks_uri, &i.jwks_sha256).await?;
         let mut candidates = keys
             .keys
             .iter()
@@ -121,6 +141,15 @@ impl Cache {
                     | (Algorithm::ES256, Some(KeyAlgorithm::ES256) | None)
             ),
             "key mismatch"
+        );
+        ensure!(
+            match (&key.algorithm, h.alg) {
+                (AlgorithmParameters::RSA(_), Algorithm::RS256) => true,
+                (AlgorithmParameters::EllipticCurve(k), Algorithm::ES256) =>
+                    k.curve == EllipticCurve::P256,
+                _ => false,
+            },
+            "unsupported signing key"
         );
         let mut v = Validation::new(h.alg);
         v.leeway = 0;
@@ -150,6 +179,10 @@ impl Cache {
                 c.check_run_id.context("check")?,
             )
         } else {
+            ensure!(
+                c.job_project_path.is_some() && c.job_project_path == c.project_path,
+                "project mismatch"
+            );
             let job = c.job_id.context("job")?;
             (
                 c.project_path.context("project")?,

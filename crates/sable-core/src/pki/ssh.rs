@@ -36,6 +36,16 @@ impl Pki {
             &self.ssh
         };
         let signing = PrivateKey::from_bytes(&ca.open(root, if pq { PQ } else { SSH })?)?;
+        ensure!(
+            signing.public_key().to_openssh()? == ca.public
+                && signing.algorithm()
+                    == if pq {
+                        Algorithm::MlDsa44Ed25519
+                    } else {
+                        Algorithm::Ed25519
+                    },
+            "SSH authority mismatch"
+        );
         let public = PublicKey::from_openssh(public)?;
         ensure!(
             public.algorithm() == Algorithm::Ed25519,
@@ -79,7 +89,7 @@ impl AgentKey {
     pub fn public(&self) -> &str {
         &self.public
     }
-    pub fn install(self, text: &str) -> Result<()> {
+    pub fn install(self, text: &str, user: &str, requested: u64, composite: bool) -> Result<()> {
         use std::{
             io::{Read, Write},
             os::unix::net::UnixStream,
@@ -90,11 +100,22 @@ impl AgentKey {
             cert.public_key() == PublicKey::from_openssh(&self.public)?.key_data(),
             "wrong leaf"
         );
+        ensure!(
+            cert.cert_type() == ssh_key::certificate::CertType::User
+                && cert.valid_principals() == [user]
+                && cert.signature_key().algorithm()
+                    == if composite {
+                        Algorithm::MlDsa44Ed25519
+                    } else {
+                        Algorithm::Ed25519
+                    },
+            "unexpected SSH certificate"
+        );
         cert.verify_signature()?;
         let now = crate::audit::now();
         let ttl = cert.valid_before().saturating_sub(now);
         ensure!(
-            (1..=900).contains(&ttl) && cert.valid_after() <= now,
+            (1..=requested.min(900)).contains(&ttl) && cert.valid_after() <= now,
             "invalid lifetime"
         );
         let mut agent =

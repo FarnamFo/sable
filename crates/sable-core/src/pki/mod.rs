@@ -139,3 +139,29 @@ impl Pki {
         Ok(())
     }
 }
+
+#[test]
+fn rejects_misbound_authorities_and_reserved_identities() -> Result<()> {
+    let root = [42; 32];
+    let mut ca = Pki::init(&root, "test.internal", false)?;
+    let id = "spiffe://test.internal/worker";
+    assert!(ca
+        .issue(&root, "spiffe://test.internal/sabled", 30, false)
+        .is_err());
+    assert!(ca.issue(&root, id, 30, true).is_err());
+    assert!(ca.current.open(&[41; 32], X).is_err());
+    let raw = ca.current.open(&root, X)?;
+    ca.current.public.push(' ');
+    assert!(ca.current.open(&root, X).is_err());
+    ca.current = Authority::wrap(&root, X, x509::generate(&root, &ca.domain)?.public, &raw)?;
+    assert!(ca.issue(&root, id, 30, false).is_err());
+    let raw = ca.ssh.open(&root, SSH)?;
+    ca.ssh = Authority::wrap(&root, SSH, ssh::generate(&root, false)?.public, &raw)?;
+    let leaf = ssh::AgentKey::generate()?;
+    assert!(ca
+        .sign(&root, "deploy", leaf.public(), false, 30, None)
+        .is_err());
+    ca.ssh.wrapped[25] ^= 1;
+    assert!(ca.ssh.open(&root, SSH).is_err());
+    Ok(())
+}

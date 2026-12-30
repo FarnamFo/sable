@@ -170,11 +170,11 @@ impl AgentKey {
             .public()
             .into())
     }
-    fn install(&mut self, cert: &str) -> PyResult<()> {
+    fn install(&mut self, cert: &str, user: &str, ttl: u64, composite: bool) -> PyResult<()> {
         self.0
             .take()
             .ok_or_else(|| PyRuntimeError::new_err("key consumed"))?
-            .install(cert)
+            .install(cert, user, ttl, composite)
             .map_err(|_| PyRuntimeError::new_err("agent installation failed"))
     }
 }

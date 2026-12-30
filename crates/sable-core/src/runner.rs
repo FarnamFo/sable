@@ -81,6 +81,9 @@ pub fn spawn(s: &State, args: &[String], password: Option<&[u8]>) -> Result<Runn
     cmd.args(&args[1..])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    cmd.env_remove("SABLE_SESSION")
+        .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+        .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL");
     for name in std::env::vars_os().map(|(k, _)| k) {
         if name.as_bytes().starts_with(b"SABLE_PG_") || name.as_bytes().starts_with(b"SABLE_REDIS_")
         {

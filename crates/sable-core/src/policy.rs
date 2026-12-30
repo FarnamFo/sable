@@ -100,7 +100,7 @@ pub fn login(s: &str) -> bool {
 impl Action {
     pub fn valid(s: &str) -> bool {
         if let Some(id) = s.strip_prefix("sign:x509:") {
-            return spiffe(id).is_ok();
+            return spiffe(id).is_ok_and(|d| id != format!("spiffe://{d}/sabled"));
         }
         if let Some(p) = s.strip_prefix("read:secrets/") {
             return path(p);
@@ -134,6 +134,8 @@ pub struct Issuer {
     pub issuer: String,
     pub audience: String,
     pub jwks_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_sha256: Option<String>,
 }
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -176,7 +178,23 @@ pub fn valid_principal(p: &str) -> bool {
 }
 impl PolicyRule {
     fn applies(&self, p: &Principal) -> bool {
-        if !matches(&self.principal, &p.name()) {
+        let valid = match p {
+            Principal::LocalUid(_) => true,
+            Principal::SpiffeId(id) => spiffe(id).is_ok(),
+            Principal::OidcClaims {
+                subject,
+                run_id,
+                run_attempt,
+                check_run_id,
+            } => {
+                subject.starts_with("oidc:")
+                    && valid_principal(subject)
+                    && [run_id, run_attempt, check_run_id]
+                        .iter()
+                        .all(|s| digits(s))
+            }
+        };
+        if !valid || !matches(&self.principal, &p.name()) {
             return false;
         }
         match p {
@@ -210,15 +228,25 @@ impl Policy {
                 matches!(i.provider.as_str(), "github" | "gitlab") && !i.audience.is_empty(),
                 "issuer configuration"
             );
-            for s in [&i.issuer, &i.jwks_uri] {
+            if let Some(pin) = &i.jwks_sha256 {
+                ensure!(
+                    pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "invalid JWKS pin"
+                );
+            }
+            for (issuer, s) in [(true, &i.issuer), (false, &i.jwks_uri)] {
                 let u = url::Url::parse(s)?;
                 ensure!(
                     u.host().is_some()
                         && u.username().is_empty()
                         && u.password().is_none()
                         && u.fragment().is_none()
+                        && (!issuer || u.query().is_none())
                         && (u.scheme() == "https"
-                            || (u.scheme() == "http" && u.host_str() == Some("127.0.0.1"))),
+                            || (!issuer
+                                && i.jwks_sha256.is_some()
+                                && u.scheme() == "http"
+                                && u.host_str() == Some("127.0.0.1"))),
                     "HTTPS required"
                 );
             }
@@ -263,15 +291,26 @@ impl Policy {
         Ok(p)
     }
     pub fn exchange_rule(&self, p: &Principal) -> Option<String> {
-        self.rule
-            .iter()
-            .find(|r| r.applies(p) && r.effect == "allow")
-            .map(|r| r.id.clone())
-    }
-    pub fn eligible(&self, p: &Principal) -> bool {
-        self.rule
-            .iter()
-            .any(|r| r.applies(p) && r.effect == "allow")
+        let applicable: Vec<_> = self.rule.iter().filter(|r| r.applies(p)).collect();
+        for r in applicable.iter().filter(|r| r.effect == "allow") {
+            for action in &r.actions {
+                // A deny on one child leaves other descendants available.
+                // An equal or broader deny covers the entire subtree.
+                if action.0.ends_with("/*") {
+                    if !applicable.iter().any(|d| {
+                        d.effect == "deny" && d.actions.iter().any(|a| matches(&a.0, &action.0))
+                    }) {
+                        return Some(r.id.clone());
+                    }
+                } else {
+                    let decision = self.decide(p, &action.0, 1);
+                    if decision.ttl > 0 {
+                        return decision.rule.map(|rule| rule.id.clone());
+                    }
+                }
+            }
+        }
+        None
     }
     pub fn decide<'a>(&'a self, p: &Principal, a: &str, ttl: u64) -> Decision<'a> {
         let mut result = Decision { rule: None, ttl: 0 };
@@ -297,7 +336,7 @@ impl Policy {
                     };
                 }
             }
-            let limit = duration(&r.max_ttl).unwrap_or(0).min(ttl);
+            let limit = duration(&r.max_ttl).unwrap_or(0);
             if result.rule.is_none() || limit < result.ttl {
                 result = Decision {
                     rule: Some(r),
@@ -305,6 +344,7 @@ impl Policy {
                 }
             }
         }
+        result.ttl = result.ttl.min(ttl);
         result
     }
 }
@@ -338,6 +378,11 @@ pub fn load(dir: &Path, root: &[u8], expected: Option<&str>) -> Result<(Policy, 
             "policy integrity failure"
         )
     }
+    use crate::storage::Stamp;
+    ensure!(
+        Stamp::read(&dir.join("sable-policy.toml"))? == Some(Stamp::new(&m)),
+        "policy changed while reading"
+    );
     Ok((
         policy,
         tag.to_hex().to_string(),
@@ -369,4 +414,59 @@ mod tests {
             assert!(duration(s).is_err());
         }
     }
+}
+
+#[test]
+fn issuer_and_key_source_require_authentication() {
+    let raw="rule=[]\n[oidc]\nprovider='github'\nissuer='https://test.invalid'\naudience='sable'\njwks_uri='http://127.0.0.1/keys'";
+    assert!(Policy::parse(raw).is_err());
+    let pinned = format!("{raw}\njwks_sha256='{}'", "ab".repeat(32));
+    assert!(Policy::parse(&pinned).is_ok());
+    assert!(Policy::parse(&pinned.replace("https://test.invalid", "http://127.0.0.1")).is_err());
+    assert!(Policy::parse(&pinned.replace("ababa", "g1234")).is_err());
+    assert!(Policy::parse(&pinned.replace("127.0.0.1", "test.invalid")).is_err());
+}
+
+#[test]
+fn typed_subjects_and_tightest_rule() -> Result<()> {
+    let raw="[[rule]]\nid='wide'\nprincipal='uid:7'\neffect='allow'\nactions=['read:secrets/key']\nmax_ttl='60s'";
+    let p = Policy::parse(&format!(
+        "{raw}\n{}",
+        raw.replace("wide", "tight").replace("60s", "10s")
+    ))?;
+    let action = "read:secrets/key";
+    assert_eq!(
+        p.decide(&Principal::SpiffeId("uid:7".into()), action, 5)
+            .ttl,
+        0
+    );
+    let d = p.decide(&Principal::LocalUid(7), action, 5);
+    assert_eq!(d.ttl, 5);
+    assert_eq!(d.rule.unwrap().id, "tight");
+    assert!(!Action::valid("sign:x509:spiffe://test.internal/sabled"));
+    Ok(())
+}
+
+#[test]
+fn exchange_requires_an_effective_grant() -> Result<()> {
+    let subject = "oidc:github:repo=org/project:env=prod:ref=refs/heads/main";
+    let who = Principal::OidcClaims {
+        subject: subject.into(),
+        run_id: "1".into(),
+        run_attempt: "1".into(),
+        check_run_id: "1".into(),
+    };
+    let rule = |effect: &str, resource: &str| {
+        format!("[[rule]]\nid='{effect}'\neffect='{effect}'\nprincipal='{subject}'\nactions=['read:secrets/{resource}']\nmax_ttl='1m'\n")
+    };
+    for resource in ["app/key", "app/*"] {
+        let allow = rule("allow", resource);
+        assert!(Policy::parse(&(allow.clone() + &rule("deny", "app/*")))?
+            .exchange_rule(&who)
+            .is_none());
+        assert!(Policy::parse(&(allow + &rule("deny", "app/private")))?
+            .exchange_rule(&who)
+            .is_some());
+    }
+    Ok(())
 }

@@ -2,6 +2,22 @@
 
 This source review covered the Unix Rust core, PyO3 interface, profile selection, command-line handling, installed dependencies and failure behavior. Tests use synthetic data in fresh directories. No production credentials or existing user vaults are needed. This is a developer review on macOS, without independent assurance or power-loss testing.
 
+## Sable 4.0 workload security review
+
+The review assumes a trusted local administrator, authenticated public bundle distribution and trusted CI issuer configuration. Integration tests use a disposable signing service and synthetic job claims. Live GitHub and GitLab tenant settings remain outside the test environment.
+
+| Boundary | Findings and changes |
+| --- | --- |
+| Federation | Loopback HTTP previously lacked key-source authentication. The signed policy now requires a SHA-256 response pin there. The cache binds entries to that pin. The verifier rejects unsupported critical headers and mismatched key types. GitLab source and job projects must agree. |
+| Sessions | An allow rule completely covered by a deny no longer qualifies for exchange. Requested lifetime caps apply alongside JWT expiry and the five-minute ceiling. Each operation still requires an independent rule decision. The runner strips inherited session and GitHub request credentials. |
+| TLS | The SDK checks the daemon DNS and reserved URI before sending a token. The broker rejects mixed bearer and certificate identities. Client leaves require digital signature usage and client authentication. A renewal observing root removal blocks new SDK handshakes. |
+| Authorities | Signing validates the public artifact against its unwrapped key. X.509 issuance checks CA validity, signing usage and the leaf expiry bound. SSH agent installation checks the requested principal, certificate type, lifetime and CA algorithm. |
+| Policy | Bounded reads reject unsafe links and permissions. The broker checks file identity after reading, rechecks authentication following JWKS retrieval and lease creation, and drops cached identities on integrity failure. Typed simulations reject identity aliases. Audit selection uses the tightest matching rule before limiting TTL to the request. |
+
+Regression coverage includes a policy edit during a real loopback JWKS fetch, restoration after an integrity failure, wrong response pins, conflicting project claims, mixed credentials, and mismatched wrapped authorities. See [ADR 007](adr/007-workload-identity-and-secret-zero.md) and [ADR 008](adr/008-ephemeral-pki-and-signed-abac-policy.md) for migration and trust assumptions.
+
+A policy MAC authenticates bytes under the vault root. It cannot detect coordinated rollback of all authenticated state. A filesystem check cannot prevent every concurrent change. Applications must recreate contexts on trust withdrawal and close established connections as appropriate. Transient library buffers may contain key material. The checks do not establish hardware isolation or guaranteed erasure.
+
 ## Sable 3.0 daemon and lease review
 
 This review covers the local daemon, CLI bridge and lease lifecycle. It assumes a trusted host, UID, runtime directory, application and provider configuration. It does not establish executable identity within a UID. Use separate OS accounts to isolate workloads.

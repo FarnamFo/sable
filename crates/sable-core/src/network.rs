@@ -99,6 +99,16 @@ impl Endpoint {
         let identity = if let Some(certs) = io.get_ref().1.peer_certificates() {
             let (_, cert) = parse_x509_certificate(certs.first().context("certificate")?.as_ref())
                 .map_err(|_| anyhow::anyhow!("certificate"))?;
+            ensure!(
+                !cert.is_ca()
+                    && cert
+                        .extended_key_usage()?
+                        .is_some_and(|e| e.value.client_auth)
+                    && cert
+                        .key_usage()?
+                        .is_some_and(|k| k.value.digital_signature()),
+                "invalid client certificate"
+            );
             let san = cert.subject_alternative_name()?.context("missing SAN")?;
             let [GeneralName::URI(id)] = san.value.general_names.as_slice() else {
                 anyhow::bail!("invalid SVID")

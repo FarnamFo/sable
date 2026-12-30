@@ -80,9 +80,11 @@ result = remote({"action": "read:secrets/payments/TOKEN", "ttl": 30}, context=ct
 token = result["password"]  # bytes, never log
 ```
 
-Use a trusted path to distribute the public bundle. The server DNS name is the trust domain. An application accepting SPIFFE peers must also authorize their URI SANs. Refresh occurs at 60% of the effective lifetime. Refresh failures never extend certificate validity. Python and library scratch buffers may contain transient copies of credentials and cannot guarantee complete zeroization.
+Use a trusted path to distribute the public bundle. The server DNS name is the trust domain. The SDK also requires the exact daemon URI `spiffe://<trust-domain>/sabled` before sending credentials. Passing an explicit TLS context suppresses ambient `SABLE_SESSION`. A workload certificate and a bearer token cannot be combined. An application accepting SPIFFE peers must also authorize their URI SANs. Refresh occurs at 60% of the effective lifetime. Refresh failures never extend certificate validity. Python and library scratch buffers may contain transient copies of credentials and cannot guarantee complete zeroization.
 
 ### CI, SSH and rotation
+
+**Upgrading a preview profile** — Before upgrading, use the previous binary locally to apply a compatible policy if your current policy uses HTTP, an issuer URL with a query, or a workload grant for the reserved daemon URI. Switch to HTTPS or temporarily remove federation. An incompatible signed policy prevents unseal. GitLab jobs now require matching `project_path` and `job_project_path` claims (GitLab 18.4+).
 
 See [the example workload policy](sable-policy.example.toml) for exact job claims, provider configuration, database leases and a forced SSH command. Configure only the grants you need. Use GitHub's `id-token: write` permission and set SABLE_ADDR, SABLE_SERVER_NAME and SABLE_CA in the job. The request credential retrieves a signed token from GitHub. For a pre-issued JWT use its environment variable directly.
 
@@ -93,7 +95,7 @@ sable auth exchange-oidc --token-env ACTIONS_ID_TOKEN_REQUEST_TOKEN \
 
 The trusted child gets SABLE_SESSION for at most five minutes. Without a child, exchange prints only expiry metadata. The session is a temporary bearer credential. No job token belongs in an argument or log. Use an isolated ssh-agent with SSH_AUTH_SOCK set and install the public SSH CA on the server via TrustedUserCAKeys. The signing command loads the certificate in the agent and prints the public certificate. For experimental composite CA signatures, supply `--alg mldsa44-ed25519` at both initialization and signing. Verify target support first.
 
-For X.509 rotation, run `sable pki rotate stage`, distribute the dual-root bundle, then run `sable pki rotate promote`. Wait for all old leaves to expire before `sable pki rotate retire`. Republish with `sable pki bundle`. Recreate long-lived Python contexts when withdrawing trust. Rotating the vault root separately rewraps the existing CA keys.
+For X.509 rotation, run `sable pki rotate stage`, distribute the dual-root bundle, then run `sable pki rotate promote`. Wait for all old leaves to expire before `sable pki rotate retire`. Republish with `sable pki bundle`. Recreate long-lived Python contexts when withdrawing trust. A context that observes a removed root during renewal refuses new socket and BIO handshakes. Rotating the vault root separately rewraps the existing CA keys.
 
 Read [workload bootstrap and federation](docs/adr/007-workload-identity-and-secret-zero.md) and [authority lifecycle and policy enforcement](docs/adr/008-ephemeral-pki-and-signed-abac-policy.md) before enabling remote access. Use a restricted network. This is experimental software without an independent assessment.
 

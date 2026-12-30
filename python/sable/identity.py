@@ -3,6 +3,7 @@ import http.client
 import json
 import os
 import re
+import stat
 import subprocess
 import urllib.parse
 from pathlib import Path
@@ -46,14 +47,25 @@ def duration(value):
 @policy.command()
 def apply(ctx: typer.Context, file: Path):
     """Authenticate again and activate the selected profile's sable-policy.toml."""
-    if (
-        file.absolute() != ctx.obj / "sable-policy.toml"
-        or file.is_symlink()
-        or not file.is_file()
-        or file.stat().st_size > 65536
-    ):
+    if file.absolute() != ctx.obj / "sable-policy.toml":
         raise typer.BadParameter("expected sable-policy.toml in the selected profile")
-    digest = hashlib.sha256(file.read_bytes()).hexdigest()
+    try:
+        fd = os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            meta = os.fstat(fd)
+            if (
+                not stat.S_ISREG(meta.st_mode)
+                or meta.st_uid != os.geteuid()
+                or meta.st_mode & 0o022
+                or meta.st_nlink != 1
+            ):
+                raise typer.BadParameter("unsafe policy file")
+            raw = stream.read(65537)
+    except OSError as exc:
+        raise typer.BadParameter("cannot read policy file") from exc
+    if len(raw) > 65536:
+        raise typer.BadParameter("oversized policy")
+    digest = hashlib.sha256(raw).hexdigest()
     typer.echo(invoke(_core.identity, ctx.obj, "apply", digest, 0)[0])
 
 
@@ -131,6 +143,7 @@ def issue(
     ):
         env = dict(os.environ, SABLE_CERT=cert_path, SABLE_KEY=key_path)
         env.pop("SABLE_SESSION", None)
+        _strip_github_request(env)
         raise typer.Exit(
             subprocess.run(command, env=env, pass_fds=(c, k), check=False).returncode
         )
@@ -142,7 +155,7 @@ def add_cert(root, user, ttl, composite):
         root, "sign:ssh:" + user, ttl, public=key.public(), composite=composite
     )
     cert = json.loads(status)["cert"]
-    key.install(cert)
+    key.install(cert, user, ttl, composite)
     return cert
 
 
@@ -159,6 +172,11 @@ def sign(
     typer.echo(invoke(add_cert, ctx.obj, principal, duration(ttl), alg != "ed25519"))
 
 
+def _strip_github_request(env):
+    env.pop("ACTIONS_ID_TOKEN_REQUEST_TOKEN", None)
+    env.pop("ACTIONS_ID_TOKEN_REQUEST_URL", None)
+
+
 def exchange(name, audience):
     token = os.environ.pop(name)
     if name == "ACTIONS_ID_TOKEN_REQUEST_TOKEN":
@@ -168,6 +186,12 @@ def exchange(name, audience):
             or not url.hostname
             or not url.hostname.endswith(".actions.githubusercontent.com")
             or url.port not in (443, None)
+            or url.username is not None
+            or url.fragment
+            or any(
+                k.lower() == "audience"
+                for k, _ in urllib.parse.parse_qsl(url.query, keep_blank_values=True)
+            )
             or not audience
         ):
             raise ValueError("invalid GitHub request")
@@ -200,4 +224,5 @@ def exchange_oidc(
         typer.echo(result["status"])
         return
     env = dict(os.environ, SABLE_SESSION=result["password"].decode())
+    _strip_github_request(env)
     raise typer.Exit(subprocess.run(command, env=env, check=False).returncode)

@@ -41,6 +41,9 @@ impl Broker {
         match policy::load(&self.dir, &self.root, Some(tag)) {
             Ok((p, _, _)) => Ok(Some(p)),
             Err(e) => {
+                self.sessions.clear();
+                self.cache = Default::default();
+                self.epoch = rand::random();
                 self.log(v, "POLICY_INTEGRITY_FAILURE", 0, None, "")?;
                 Err(e)
             }
@@ -347,14 +350,20 @@ impl Broker {
             let Ok((principal, record)) = self.cache.verify(issuer, &r.token).await else {
                 return self.deny("anonymous", "exchange");
             };
+            self.policy(&v)?;
+            let now = seconds();
+            if record.exp <= now || r.work.ttl == 0 {
+                return self.deny(&principal.audit(), "exchange");
+            }
             s.replay.retain(|r| r.exp > now);
-            if !p.eligible(&principal)
+            let rule = p.exchange_rule(&principal);
+            if rule.is_none()
                 || s.replay.iter().any(|old| old.id == record.id)
                 || s.replay.len() >= 256
             {
                 return self.deny(&principal.audit(), "exchange");
             }
-            let exp = record.exp.min(now + 300);
+            let exp = record.exp.min(now + r.work.ttl.min(300));
             s.replay.push(record);
             let mut bytes = zeroize::Zeroizing::new([0; 32]);
             OsRng.try_fill_bytes(&mut *bytes)?;
@@ -369,7 +378,7 @@ impl Broker {
                 Some(DecisionLog {
                     principal: principal.audit(),
                     action: "exchange".into(),
-                    rule: p.exchange_rule(&principal),
+                    rule,
                     ttl: exp - now,
                     serial: None,
                 }),
@@ -386,7 +395,9 @@ impl Broker {
         }
         let (who, exp) = if let Some((id, expiry)) = r.identity {
             ensure!(
-                policy::spiffe(&id)? == s.pki.context("no CA")?.domain,
+                r.token.is_empty()
+                    && id != format!("spiffe://{}/sabled", policy::spiffe(&id)?)
+                    && policy::spiffe(&id)? == s.pki.context("no CA")?.domain,
                 "domain mismatch"
             );
             (Principal::SpiffeId(id), expiry)
